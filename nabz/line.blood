@@ -26,12 +26,20 @@ pub enum nabz.Event {
 pub trait nabz.Agent {
     /// Called when something happens. Use `reply` to answer.
     fn on(mut a: Self, move event: nabz.Event, mut reply: nabz.Reply) from {};
-    /// Called every 20 ms with the call's clock. Collect work that finished elsewhere here.
-    fn tick(mut _a: Self, _now_ms: u64, mut _reply: nabz.Reply) from {} {}
+    /// Called every 20 ms with the call's clock and what the caller's side sounded like.
+    fn tick(mut _a: Self, _now_ms: u64, _pcm: [i16], mut _reply: nabz.Reply) from {} {}
+    /// For agents that talk to a model somewhere else: hands over messages waiting to be sent.
+    fn outbox(mut _a: Self) -> Vec<str> from {} { [] }
+    /// A message from that model.
+    fn inbox(mut _a: Self, _text: [u8], mut _reply: nabz.Reply) from {} {}
+    /// The connection to that model is up, or could not be made or kept. A failed one is tried again.
+    fn linked(mut _a: Self, _up: bool, mut _reply: nabz.Reply) from {} {}
 }
 
 priv enum Op {
-    Play { clip: u64, ulaw: Vec<u8> },
+    Open { clip: u64 },
+    Add { clip: u64, ulaw: Vec<u8> },
+    Close { clip: u64 },
     Stop,
     Keys { digits: str },
     HangUp,
@@ -41,7 +49,11 @@ priv enum Op {
 pub struct nabz.Reply {
     priv ops: Vec<Op>,
     priv next: u64,
+    priv talking: bool,
 }
+
+/// Whether the caller was hearing the agent when this happened.
+pub fn nabz.Reply.is_talking(r: nabz.Reply) -> bool { r.talking }
 
 /// Plays 8 kHz audio and returns the clip's number, which `Played` and `Interrupted` repeat.
 pub fn nabz.Reply.play(mut r: nabz.Reply, pcm: [i16]) -> u64 {
@@ -50,11 +62,26 @@ pub fn nabz.Reply.play(mut r: nabz.Reply, pcm: [i16]) -> u64 {
 
 /// Plays audio that is already mu-law, as many speech services return it.
 pub fn nabz.Reply.play_ulaw(mut r: nabz.Reply, move ulaw: Vec<u8>) -> u64 {
-    let clip = r.next
-    r.next += 1
-    r.ops.push(.Play { clip, ulaw: move ulaw })
+    let clip = r.open()
+    r.ops.push(.Add { clip, ulaw: move ulaw })
+    r.close(clip)
     clip
 }
+
+/// Starts a clip whose audio arrives in pieces. It counts as one clip however many there are.
+/// `close` it after the last piece: until then the agent is taken to be in the middle of speaking.
+pub fn nabz.Reply.open(mut r: nabz.Reply) -> u64 {
+    let clip = r.next
+    r.next += 1
+    r.ops.push(.Open { clip })
+    clip
+}
+
+/// Adds audio to an open clip. Does nothing if the clip was interrupted or stopped.
+pub fn nabz.Reply.add(mut r: nabz.Reply, clip: u64, pcm: [i16]) { r.ops.push(.Add { clip, ulaw: nabz.to_ulaw(pcm) }) }
+
+/// Says that a clip is complete. `Played` follows once all of it has been heard.
+pub fn nabz.Reply.close(mut r: nabz.Reply, clip: u64) { r.ops.push(.Close { clip }) }
 
 /// Stops talking at once and forgets everything queued.
 pub fn nabz.Reply.stop(mut r: nabz.Reply) { r.ops.push(.Stop) }
@@ -76,7 +103,8 @@ pub fn nabz.Reply.hang_up(mut r: nabz.Reply) { r.ops.push(.HangUp) }
 /// What the phone side must do next.
 @derive(std.Eq, std.Show)
 pub enum nabz.Command {
-    Play { clip: u64, ulaw: Vec<u8> },
+    /// Play this, then send back the mark for `clip` and `part`.
+    Play { clip: u64, part: u64, ulaw: Vec<u8> },
     Clear,
     Keys { digits: str },
     HangUp,
@@ -95,7 +123,17 @@ pub struct nabz.LineConfig {
 }
 
 @derive(Copy)
-priv struct Playing { clip: u64, from: u64, ms: u64 }
+priv struct Playing {
+    clip: u64,
+    /// When it is first heard and when, with what has arrived so far, it falls silent.
+    from: u64,
+    until: u64,
+    ms: u64,
+    /// Pieces sent, and pieces known to have been heard.
+    parts: u64,
+    heard: u64,
+    open: bool,
+}
 
 /// One phone call. It does no input or output and never looks at a clock: messages go in,
 /// commands come out, and time is whatever the audio says it is. That is what lets a test run ten
@@ -135,12 +173,14 @@ pub fn nabz.Line.is_over<A: nabz.Agent>(l: nabz.Line<A>) -> bool { l.over }
 /// Whether audio is being played to the caller.
 pub fn nabz.Line.is_talking<A: nabz.Agent>(l: nabz.Line<A>) -> bool { l.playing.len() > 0 }
 
-/// The mark sent after a clip.
-pub fn nabz.mark_name(clip: u64) -> str { "nabz-$clip" }
+/// The mark sent after each piece of a clip.
+pub fn nabz.mark_name(clip: u64, part: u64) -> str { "nabz-$clip-$part" }
 
-priv fn clip_of(mark: str) -> u64 {
-    if mark.len <= 5 || mark[0..5] != "nabz-" { return 0 }
-    std.num.parse_u64(mark[5..mark.len]) ?? 0
+/// The clip and piece in a mark, or zeros if it is not one of ours.
+priv fn read_mark(mark: str) -> (u64, u64) {
+    let words = std.text.split(mark, "-")
+    if words.len() != 3 || words[0] != "nabz" { return (0, 0) }
+    (std.num.parse_u64(words[1]) ?? 0, std.num.parse_u64(words[2]) ?? 0)
 }
 
 /// Takes one message from the phone and adds what to do about it to `out`.
@@ -158,7 +198,10 @@ pub fn nabz.Line.take<A: nabz.Agent>(mut l: nabz.Line<A>, move message: nabz.Inc
             calm(mut l)
             tell(mut l, .Key { digit }, mut out)
         }
-        .Mark { name } => marked(mut l, clip_of(name), mut out)
+        .Mark { name } => {
+            let (clip, part) = read_mark(name)
+            marked(mut l, clip, part, mut out)
+        }
         .Stop => nabz.Line.end(mut l, mut out)
         .Connected | .Ignored => {}
     }
@@ -176,7 +219,7 @@ pub fn nabz.Line.end<A: nabz.Agent>(mut l: nabz.Line<A>, mut out: Vec<nabz.Comma
     l.playing.clear()
     if l.started {
         // Whatever the agent asks for now has nobody to hear it.
-        let reply = nabz.Reply { ops: [], next: l.next_clip }
+        let reply = nabz.Reply { ops: [], next: l.next_clip, talking: l.playing.len() > 0 }
         nabz.Agent.on<A>(mut l.agent, .Ended, mut reply)
     }
 }
@@ -187,22 +230,35 @@ priv fn calm<A: nabz.Agent>(mut l: nabz.Line<A>) {
 }
 
 priv fn tell<A: nabz.Agent>(mut l: nabz.Line<A>, move event: nabz.Event, mut out: Vec<nabz.Command>) {
-    let reply = nabz.Reply { ops: [], next: l.next_clip }
+    let reply = nabz.Reply { ops: [], next: l.next_clip, talking: l.playing.len() > 0 }
     nabz.Agent.on<A>(mut l.agent, move event, mut reply)
     apply(mut l, move reply, mut out)
 }
 
 priv fn apply<A: nabz.Agent>(mut l: nabz.Line<A>, move reply: nabz.Reply, mut out: Vec<nabz.Command>) {
-    let nabz.Reply { ops, next } = move reply
+    let nabz.Reply { ops, next, .. } = move reply
     l.next_clip = next
     for op in move ops {
         if l.leaving || l.over { continue }
         match move op {
-            .Play { clip, ulaw } => {
+            .Open { clip } => {
+                let start = busy_until(l)
+                l.playing.push(Playing { clip, from: start, until: start, ms: 0, parts: 0, heard: 0, open: true })
+            }
+            .Add { clip, ulaw } => {
+                let i = l.playing.find_index({ p => p.clip == clip && p.open }) ?? continue
+                if ulaw.len() == 0 { continue }
                 let ms = ulaw.len() * 1000 / RATE
-                let busy = if l.playing.len() > 0 { let p = l.playing[l.playing.len() - 1]; p.from + p.ms } else { 0 }
-                l.playing.push(Playing { clip, from: if busy > l.now { busy } else { l.now }, ms })
-                out.push(.Play { clip, ulaw })
+                l.playing[i].until = (if l.playing[i].until > l.now { l.playing[i].until } else { l.now }) + ms
+                l.playing[i].ms += ms
+                l.playing[i].parts += 1
+                let part = l.playing[i].parts
+                out.push(.Play { clip, part, ulaw })
+            }
+            .Close { clip } => {
+                let i = l.playing.find_index({ p => p.clip == clip }) ?? continue
+                l.playing[i].open = false
+                settle_played(mut l, mut out)
             }
             .Stop => if l.playing.len() > 0 {
                 l.playing.clear()
@@ -213,12 +269,18 @@ priv fn apply<A: nabz.Agent>(mut l: nabz.Line<A>, move reply: nabz.Reply, mut ou
             .HangUp => {
                 l.leaving = true
                 // If the last mark never comes back, leave anyway.
-                let busy = if l.playing.len() > 0 { let p = l.playing[l.playing.len() - 1]; p.from + p.ms } else { l.now }
-                l.leave_by = busy + 5000
+                l.leave_by = busy_until(l) + 5000
             }
         }
     }
     leave_if_done(mut l, mut out)
+}
+
+/// When the caller will have heard everything sent so far.
+priv fn busy_until<A: nabz.Agent>(l: nabz.Line<A>) -> u64 {
+    let end = l.now
+    for p in l.playing { if p.until > end { end = p.until } }
+    end
 }
 
 priv fn leave_if_done<A: nabz.Agent>(mut l: nabz.Line<A>, mut out: Vec<nabz.Command>) {
@@ -227,19 +289,26 @@ priv fn leave_if_done<A: nabz.Agent>(mut l: nabz.Line<A>, mut out: Vec<nabz.Comm
     nabz.Line.end(mut l, mut out)
 }
 
-priv fn marked<A: nabz.Agent>(mut l: nabz.Line<A>, clip: u64, mut out: Vec<nabz.Command>) {
-    // Clips play in order, so this mark also settles any earlier one. A mark for a clip that was
-    // cleared is not in the list any more, and is ignored.
-    if !l.playing.any({ p => p.clip == clip }) { return }
-    while l.playing.len() > 0 && l.playing[0].clip <= clip {
+priv fn marked<A: nabz.Agent>(mut l: nabz.Line<A>, clip: u64, part: u64, mut out: Vec<nabz.Command>) {
+    // A mark for a clip that was cleared finds nothing here, and is ignored.
+    let i = l.playing.find_index({ p => p.clip == clip }) ?? return
+    if part <= l.playing[i].heard || part > l.playing[i].parts { return }
+    l.playing[i].heard = part
+    // Audio plays in order, so this mark also settles every earlier clip.
+    for k in 0..i { l.playing[k].heard = l.playing[k].parts }
+    settle_played(mut l, mut out)
+    leave_if_done(mut l, mut out)
+}
+
+/// Reports clips that are complete and have been heard, in order.
+priv fn settle_played<A: nabz.Agent>(mut l: nabz.Line<A>, mut out: Vec<nabz.Command>) {
+    while !l.over && l.playing.len() > 0 && !l.playing[0].open && l.playing[0].heard == l.playing[0].parts {
         let done = l.playing[0].clip
         let _ = try l.playing.remove(0)
         if l.playing.len() > 0 && l.playing[0].from > l.now { l.playing[0].from = l.now }
         calm(mut l)
         tell(mut l, .Played { clip: done }, mut out)
-        if l.over { return }
     }
-    leave_if_done(mut l, mut out)
 }
 
 priv fn audio<A: nabz.Agent>(mut l: nabz.Line<A>, at_ms: u64, ulaw: [u8], mut out: Vec<nabz.Command>) {
@@ -253,22 +322,23 @@ priv fn audio<A: nabz.Agent>(mut l: nabz.Line<A>, at_ms: u64, ulaw: [u8], mut ou
         if hole > MAX_HOLE_MS { l.now += hole - MAX_HOLE_MS }
         for _ in 0..(if hole > MAX_HOLE_MS { MAX_HOLE_MS } else { hole }) / FRAME_MS {
             let sound = l.ear.lost()
-            frame(mut l, move sound, mut out)
+            let blank: [i16; 160] = [0; 160]
+            frame(mut l, blank, move sound, mut out)
             if l.over { return }
         }
     }
     for b in ulaw {
         l.part.push(nabz.ulaw_decode(b))
         if l.part.len() == FRAME {
-            let sound = l.ear.hear(l.part)
-            l.part.clear()
-            frame(mut l, move sound, mut out)
+            let pcm = std.mem.replace(mut l.part, [])
+            let sound = l.ear.hear(pcm)
+            frame(mut l, pcm, move sound, mut out)
             if l.over { return }
         }
     }
 }
 
-priv fn frame<A: nabz.Agent>(mut l: nabz.Line<A>, move sound: nabz.Sound, mut out: Vec<nabz.Command>) {
+priv fn frame<A: nabz.Agent>(mut l: nabz.Line<A>, pcm: [i16], move sound: nabz.Sound, mut out: Vec<nabz.Command>) {
     l.now += FRAME_MS
     match move sound {
         .Nothing => {}
@@ -288,7 +358,8 @@ priv fn frame<A: nabz.Agent>(mut l: nabz.Line<A>, move sound: nabz.Sound, mut ou
         tell(mut l, .Interrupted { clip: p.clip, heard_ms: if played < p.ms { played } else { p.ms }, dropped }, mut out)
         if l.over { return }
     }
-    if l.ear.is_speaking() || l.playing.len() > 0 {
+    // An open clip whose next piece does not come is silence too.
+    if l.ear.is_speaking() || busy_until(l) > l.now || l.playing.any({ p => !p.open }) {
         calm(mut l)
     } else if l.cfg.quiet_ms > 0 && l.now >= l.calm_since + l.cfg.quiet_ms * (l.quiets + 1) {
         l.quiets += 1
@@ -296,7 +367,26 @@ priv fn frame<A: nabz.Agent>(mut l: nabz.Line<A>, move sound: nabz.Sound, mut ou
         tell(mut l, .Quiet { times }, mut out)
         if l.over { return }
     }
-    let reply = nabz.Reply { ops: [], next: l.next_clip }
-    nabz.Agent.tick<A>(mut l.agent, l.now, mut reply)
+    let reply = nabz.Reply { ops: [], next: l.next_clip, talking: l.playing.len() > 0 }
+    nabz.Agent.tick<A>(mut l.agent, l.now, pcm, mut reply)
+    apply(mut l, move reply, mut out)
+}
+
+/// What the agent wants to send to its model.
+pub fn nabz.Line.outbox<A: nabz.Agent>(mut l: nabz.Line<A>) -> Vec<str> { nabz.Agent.outbox<A>(mut l.agent) }
+
+/// Gives the agent a message from its model.
+pub fn nabz.Line.inbox<A: nabz.Agent>(mut l: nabz.Line<A>, text: [u8], mut out: Vec<nabz.Command>) {
+    if l.over { return }
+    let reply = nabz.Reply { ops: [], next: l.next_clip, talking: l.playing.len() > 0 }
+    nabz.Agent.inbox<A>(mut l.agent, text, mut reply)
+    apply(mut l, move reply, mut out)
+}
+
+/// Tells the agent whether it has a connection to its model.
+pub fn nabz.Line.linked<A: nabz.Agent>(mut l: nabz.Line<A>, up: bool, mut out: Vec<nabz.Command>) {
+    if l.over { return }
+    let reply = nabz.Reply { ops: [], next: l.next_clip, talking: l.playing.len() > 0 }
+    nabz.Agent.linked<A>(mut l.agent, up, mut reply)
     apply(mut l, move reply, mut out)
 }

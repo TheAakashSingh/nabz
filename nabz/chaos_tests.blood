@@ -38,7 +38,7 @@ impl nabz.Agent for Chaos {
             reply.hang_up()
         }
     }
-    fn tick(mut a: Self, now_ms: u64, mut _reply: nabz.Reply) {
+    fn tick(mut a: Self, now_ms: u64, _pcm: [i16], mut _reply: nabz.Reply) {
         if now_ms <= a.last_ms { a.out_of_order += 1 }
         a.last_ms = now_ms
     }

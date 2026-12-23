@@ -69,7 +69,7 @@ pub struct nabz.Report<A> {
 }
 
 @derive(Copy)
-priv struct Clip { clip: u64, left: u64, played: u64 }
+priv struct Clip { clip: u64, left: u64 }
 priv enum Queued { Audio(Clip), Mark { name: str } }
 priv struct Letter { due: u64, text: str }
 
@@ -81,7 +81,10 @@ priv struct Phone {
     to_line: Vec<Letter>,
     to_phone: Vec<Letter>,
     log: Vec<nabz.Moment>,
-    next_clip: u64,
+    /// The clip being heard now, or 0, and how much of it has been heard.
+    clip: u64,
+    last_clip: u64,
+    played: u64,
     messages: u64,
     gone: bool,
 }
@@ -137,23 +140,32 @@ priv fn phone_reads(mut p: Phone, text: str) fails { std.json.Bad, std.Malformed
         "media" => {
             let raw = c.field("media")?.field("payload")?.as_str()?
             let ulaw = std.enc.base64_decode_vec(raw, std.enc.Base64.Standard)?
-            let clip = p.next_clip
-            p.next_clip += 1
-            p.queue.push(.Audio(Clip { clip, left: ulaw.len(), played: 0 }))
+            // Its number follows, in the mark.
+            p.queue.push(.Audio(Clip { clip: 0, left: ulaw.len() }))
         }
-        "mark" => p.queue.push(.Mark { name: c.field("mark")?.field("name")?.as_str()? })
+        "mark" => {
+            let name = c.field("mark")?.field("name")?.as_str()?
+            let (clip, _) = read_mark(name)
+            let n = p.queue.len()
+            if n > 0 && p.queue[n - 1] is .Audio(a) { p.queue[n - 1] = .Audio(Clip { clip, left: a.left }) }
+            p.queue.push(.Mark { name })
+        }
         "clear" => {
             // Twilio throws the audio away and sends back every mark that was waiting.
             let marks: Vec<str> = []
-            let cut: Option<nabz.What> = .None
             let waiting: Vec<Queued> = std.mem.replace(mut p.queue, [])
             for q in move waiting {
                 match move q {
-                    .Audio(a) => if a.played > 0 { cut = .Some(.AgentCutOff { clip: a.clip, heard_ms: a.played * 1000 / RATE }) }
+                    .Audio(_) => {}
                     .Mark { name } => marks.push(name)
                 }
             }
-            if move cut is .Some(w) { note(mut p, move w) }
+            if p.clip > 0 {
+                let clip = p.clip
+                let heard_ms = p.played * 1000 / RATE
+                p.clip = 0
+                note(mut p, .AgentCutOff { clip, heard_ms })
+            }
             for name in move marks { send_mark(mut p, name) }
         }
         "dtmf" => note(mut p, .AgentPresses { digits: c.field("dtmf")?.field("digits")?.as_str()? })
@@ -169,40 +181,74 @@ priv fn send_mark(mut p: Phone, name: str) {
 /// Plays one frame of the agent's audio. Returns whether the caller heard anything.
 priv fn play_frame(mut p: Phone) -> bool {
     let room = FRAME
-    let heard = false
-    while p.queue.len() > 0 {
+    while p.queue.len() > 0 && room > 0 {
         let first = p.queue.remove(0) ?? break
         match move first {
             .Mark { name } => send_mark(mut p, name)
             .Audio(a) => {
-                let Clip { clip, left, played } = move a
-                if played == 0 && left > 0 { note(mut p, .AgentStarts { clip }) }
-                let n = if left < room { left } else { room }
-                room -= n
-                heard = heard || n > 0
-                if left > n {
-                    p.queue.insert(0, .Audio(Clip { clip, left: left - n, played: played + n })) ?? {}
-                    break
+                if a.clip != p.clip {
+                    if p.clip > 0 {
+                        let clip = p.clip
+                        note(mut p, .AgentStops { clip })
+                    }
+                    if a.clip != p.last_clip { p.played = 0 }
+                    p.clip = a.clip
+                    p.last_clip = a.clip
+                    note(mut p, .AgentStarts { clip: a.clip })
                 }
-                if left > 0 { p.log.push(nabz.Moment { at_ms: p.now + FRAME_MS, what: .AgentStops { clip } }) }
+                let n = if a.left < room { a.left } else { room }
+                room -= n
+                p.played += n
+                if a.left > n { p.queue.insert(0, .Audio(Clip { clip: a.clip, left: a.left - n })) ?? {} }
             }
         }
     }
-    heard
+    // Marks right after the last sound come back with it.
+    while p.queue.len() > 0 && p.queue[0] is .Mark { .. } {
+        let next = p.queue.remove(0) ?? break
+        if move next is .Mark { name } { send_mark(mut p, name) }
+    }
+    if p.queue.len() == 0 && p.clip > 0 {
+        let clip = p.clip
+        p.clip = 0
+        p.log.push(nabz.Moment { at_ms: p.now + FRAME_MS, what: .AgentStops { clip } })
+    }
+    room < FRAME
 }
 
 /// Writes a command the way the server does. Returns false when the call should end.
 pub fn nabz.write_command(stream: str, command: nabz.Command, mut out: Vec<str>) -> bool {
     match command {
-        .Play { clip, ulaw } => {
+        .Play { clip, part, ulaw } => {
             out.push(nabz.write_audio(stream, ulaw))
-            out.push(nabz.write_mark(stream, nabz.mark_name(clip)))
+            out.push(nabz.write_mark(stream, nabz.mark_name(clip, part)))
         }
         .Clear => out.push(nabz.write_clear(stream))
         .Keys { digits } => out.push(nabz.write_keys(stream, digits))
         .HangUp => return false
     }
     true
+}
+
+/// What sits at the other end of an agent's connection to its model, in a test.
+pub trait nabz.Model {
+    /// Somebody connects. Returns whether that works.
+    fn link(mut m: Self, now_ms: u64) -> bool from {};
+    /// A message from the agent.
+    fn hear(mut m: Self, now_ms: u64, text: [u8]) from {};
+    /// Called every 20 ms. Adds messages for the agent to `out`, and returns whether the
+    /// connection is still there.
+    fn tick(mut m: Self, now_ms: u64, mut out: Vec<str>) -> bool from {};
+}
+
+/// For agents that do their own thinking: nobody ever connects.
+@derive(Copy)
+priv struct Alone {}
+
+impl nabz.Model for Alone {
+    fn link(mut _m: Self, _now_ms: u64) -> bool { true }
+    fn hear(mut _m: Self, _now_ms: u64, _text: [u8]) {}
+    fn tick(mut _m: Self, _now_ms: u64, mut _out: Vec<str>) -> bool { true }
 }
 
 /// Runs a whole phone call against `agent` with no network, no audio device and no waiting.
@@ -215,13 +261,28 @@ pub fn nabz.simulate<A: nabz.Agent>(
     network: nabz.Network = nabz.Network {},
     cfg: nabz.LineConfig = nabz.LineConfig {},
 ) -> nabz.Report<A> {
+    let (report, _) = nabz.simulate_with<A, Alone>(move agent, Alone {}, script, network, cfg)
+    report
+}
+
+/// Like [[nabz.simulate]], with `model` at the other end of the agent's connection. Returns the
+/// model too, so a test can look at what reached it.
+pub fn nabz.simulate_with<A: nabz.Agent, M: nabz.Model>(
+    move agent: A,
+    move model: M,
+    script: Vec<nabz.Step>,
+    network: nabz.Network = nabz.Network {},
+    cfg: nabz.LineConfig = nabz.LineConfig {},
+) -> (nabz.Report<A>, M) {
     let line = nabz.Line.new<A>(move agent, cfg)
     let voice = nabz.voice(network.voice)
-    let p = Phone { now: 0, queue: [], to_line: [], to_phone: [], log: [], next_clip: 1, messages: 0, gone: false }
+    let p = Phone { now: 0, queue: [], to_line: [], to_phone: [], log: [], clip: 0, last_clip: 0, played: 0, messages: 0, gone: false }
     let rng = network.seed * 2 + 0x9e37_79b9_7f4a_7c15
     let commands: Vec<nabz.Command> = []
     line.take(.Start { stream: "MZsim", call: "CAsim", params: [] }, mut commands)
 
+    let up = false
+    let try_at: u64 = 0
     let at: u64 = 0
     let into: u64 = 0
     let waited: u64 = 0
@@ -313,7 +374,24 @@ pub fn nabz.simulate<A: nabz.Agent>(
             line.take(move got, mut commands)
         }
 
-        // 5. With nothing left to do and nothing left to hear, the caller hangs up.
+        // 5. The agent and its model exchange what they have.
+        if !up && p.now >= try_at {
+            up = nabz.Model.link<M>(mut model, p.now)
+            line.linked(up, mut commands)
+            try_at = p.now + 500
+        }
+        if up {
+            for text in move line.outbox() { nabz.Model.hear<M>(mut model, p.now, text) }
+            let answers: Vec<str> = []
+            up = nabz.Model.tick<M>(mut model, p.now, mut answers)
+            for text in move answers { line.inbox(text, mut commands) }
+            if !up {
+                line.linked(false, mut commands)
+                try_at = p.now + 500
+            }
+        }
+
+        // 6. With nothing left to do and nothing left to hear, the caller hangs up.
         if at >= script.len() {
             if p.queue.len() > 0 || p.to_phone.len() > 0 || commands.len() > 0 { into = 0 } else { into += FRAME_MS }
             if into >= 2000 + 2 * network.delay_ms { p.gone = true }
@@ -326,7 +404,7 @@ pub fn nabz.simulate<A: nabz.Agent>(
     let Phone { log, now, messages, .. } = move p
     let nabz.Line { agent: back, .. } = move line
     let reply_ms = replies(log)
-    nabz.Report<A> { agent: move back, log: move log, ms: now, reply_ms, both_ms, messages }
+    (nabz.Report<A> { agent: move back, log: move log, ms: now, reply_ms, both_ms, messages }, model)
 }
 
 priv fn replies(log: Vec<nabz.Moment>) -> Vec<u64> {

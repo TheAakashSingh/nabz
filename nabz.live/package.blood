@@ -1,0 +1,13 @@
+/// `nabz.live`: joins phone calls to a model that speaks over a WebSocket, such as Gemini Live.
+///
+/// This part needs Blood's `http` and `tls` packages. Blood's authors call its TLS early
+/// pre-alpha and unaudited. The core of nabz does not use it.
+Package {
+    name: "nabz.live"
+    version: "0.2.0"
+    deps: [
+        Dep { name: "nabz", caps: [.Clock, .Net] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+    ]
+}

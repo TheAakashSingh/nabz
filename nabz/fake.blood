@@ -1,0 +1,161 @@
+namespace nabz
+
+/// A stand-in for Gemini's Live API, for tests that need no key, no network and no money.
+///
+/// It does not understand anything: it answers every turn with a tone. But it is strict about the
+/// protocol, and notes every rule that is broken in `faults`. It can be slow, silent, unreachable
+/// or cut off.
+pub struct nabz.FakeGemini {
+    /// Time from the end of the caller's turn to the first sound of the answer.
+    pub think_ms: u64 = 400,
+    /// How long it goes on sending an answer after it was interrupted.
+    pub lag_ms: u64 = 120,
+    /// Length of each answer.
+    pub answer_ms: u64 = 3000,
+    /// Moments, in order, at which the connection breaks.
+    pub cuts: Vec<u64>,
+    /// Never lets anybody connect.
+    pub refuses: bool = false,
+    /// Connects, but never answers.
+    pub mute: bool = false,
+    /// On this turn, counting from 1, asks for `tool` before it answers. 0 is never.
+    pub tool_turn: u64 = 0,
+    pub tool: str = "",
+    /// Arguments for `tool`, as JSON.
+    pub tool_args: str = "{}",
+
+    /// Words it was told, in order.
+    pub told: Vec<str>,
+    /// Results that tools sent back, as JSON.
+    pub results: Vec<str>,
+    /// Milliseconds of sound in each of the caller's turns.
+    pub turns: Vec<u64>,
+    pub interrupted: u64 = 0,
+    /// Times somebody connected, and how many of those continued an earlier conversation.
+    pub links: u64 = 0,
+    pub resumed: u64 = 0,
+    /// Every broken rule. Should always be empty.
+    pub faults: Vec<str>,
+
+    priv ready: bool = false,
+    priv greet: bool = false,
+    priv in_turn: bool = false,
+    priv sound: u64 = 0,
+    priv stop_at: u64 = 0,
+    priv answer_at: u64 = 0,
+    priv left_ms: u64 = 0,
+    priv phase: u64 = 0,
+    priv asked: u64 = 0,
+}
+
+pub fn nabz.FakeGemini.new() -> nabz.FakeGemini { nabz.FakeGemini { cuts: [], told: [], results: [], turns: [], faults: [] } }
+
+priv fn owe(mut m: nabz.FakeGemini, now: u64) {
+    m.asked += 1
+    if !m.mute { m.answer_at = now + m.think_ms }
+}
+
+priv fn fake_reads(mut m: nabz.FakeGemini, now: u64, text: [u8]) fails { std.json.Bad } {
+    let c = std.json.Cursor.new(text)
+    if c.opt_field("setup")? is .Some(s) {
+        if m.ready || m.greet { m.faults.push("setup sent twice") }
+        let _ = s.field("model")?.as_str()?
+        if !s.field("realtimeInputConfig")?.field("automaticActivityDetection")?.bool_or("disabled", false)? { m.faults.push("the model would also decide who is speaking") }
+        if s.field("sessionResumption")?.str_or("handle", "")? != "" { m.resumed += 1 }
+        m.greet = true
+        return
+    }
+    if !m.ready { m.faults.push("spoke before setupComplete") }
+    if c.opt_field("toolResponse")? is .Some(t) {
+        m.results.push(std.bytes.to_str(t.raw()?) ?? "")
+        return
+    }
+    let r = c.field("realtimeInput")?
+    if r.opt_field("text")? is .Some(t) {
+        m.told.push(t.as_str()?)
+        owe(mut m, now)
+    } else if r.opt_field("activityStart")? is .Some(_) {
+        if m.in_turn { m.faults.push("activityStart twice") }
+        m.in_turn = true
+        m.sound = 0
+        m.answer_at = 0
+        if m.left_ms > 0 { m.stop_at = now + m.lag_ms }
+    } else if r.opt_field("activityEnd")? is .Some(_) {
+        if !m.in_turn { m.faults.push("activityEnd without a start") }
+        m.in_turn = false
+        m.turns.push(m.sound)
+        owe(mut m, now)
+    } else {
+        let a = r.field("audio")?
+        if a.field("mimeType")?.as_str()? != "audio/pcm;rate=8000" { m.faults.push("wrong mimeType") }
+        let raw = std.enc.base64_decode_vec(a.field("data")?.as_str()?, std.enc.Base64.Standard) ?? []
+        if raw.len() == 0 || raw.len() % 2 != 0 { m.faults.push("broken audio") }
+        if !m.in_turn { m.faults.push("audio outside a turn") }
+        m.sound += raw.len() / 16
+    }
+}
+
+impl nabz.Model for nabz.FakeGemini {
+    fn link(mut m: Self, _now_ms: u64) -> bool {
+        if m.refuses { return false }
+        m.links += 1
+        m.ready = false
+        m.greet = false
+        m.in_turn = false
+        m.answer_at = 0
+        m.stop_at = 0
+        m.left_ms = 0
+        true
+    }
+
+    fn hear(mut m: Self, now_ms: u64, text: [u8]) {
+        fake_reads(mut m, now_ms, text) catch { std.json.Bad { .. } => m.faults.push("not a message Gemini knows") }
+    }
+
+    fn tick(mut m: Self, now_ms: u64, mut out: Vec<str>) -> bool {
+        if m.cuts.len() > 0 && now_ms >= m.cuts[0] {
+            let _ = try m.cuts.remove(0)
+            return false
+        }
+        if m.greet && !m.ready {
+            m.ready = true
+            out.push("{\"setupComplete\":{}}")
+            let n = m.links
+            out.push("{\"sessionResumptionUpdate\":{\"newHandle\":\"handle-$n\",\"resumable\":true}}")
+        }
+        if m.stop_at > 0 && now_ms >= m.stop_at {
+            m.stop_at = 0
+            m.left_ms = 0
+            m.interrupted += 1
+            out.push("{\"serverContent\":{\"interrupted\":true}}")
+        }
+        if m.answer_at > 0 && now_ms >= m.answer_at {
+            m.answer_at = 0
+            if m.asked == m.tool_turn && m.tool != "" {
+                let name = m.tool
+                let args = m.tool_args
+                out.push("{\"toolCall\":{\"functionCalls\":[{\"id\":\"call-1\",\"name\":\"$name\",\"args\":$args}]}}")
+            }
+            m.left_ms = m.answer_ms
+            out.push("{\"serverContent\":{\"outputTranscription\":{\"text\":\"beep \"}}}")
+        } else if m.left_ms > 0 {
+            // Faster than real time, as the real one is: 80 ms of sound every 20 ms.
+            let ms = if m.left_ms < 80 { m.left_ms } else { 80 }
+            let bytes: Vec<u8> = []
+            for _ in 0..ms * 24 {
+                let v = ((m.phase.to_f64() * 0.1151917306316258).sin() * 4000.0).to_i64().to_i32() + 65_536
+                bytes.push((v & 0xff).to_u8())
+                bytes.push(((v >> 8) & 0xff).to_u8())
+                m.phase += 1
+            }
+            m.left_ms -= ms
+            let data = std.enc.base64_str(bytes, std.enc.Base64.Standard)
+            out.push("{\"serverContent\":{\"modelTurn\":{\"parts\":[{\"inlineData\":{\"mimeType\":\"audio/pcm;rate=24000\",\"data\":\"$data\"}}]}}}")
+            if m.left_ms == 0 {
+                out.push("{\"serverContent\":{\"generationComplete\":true}}")
+                out.push("{\"serverContent\":{\"turnComplete\":true}}")
+            }
+        }
+        true
+    }
+}

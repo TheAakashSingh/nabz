@@ -1,0 +1,172 @@
+namespace nabz
+
+priv fn clinic() -> nabz.Gemini<nabz.NoTools> { nabz.Gemini.new(nabz.GeminiConfig { instructions: "You answer the phone for a \"clinic\" in नोएडा." }) }
+
+priv fn talk<T: nabz.Tools>(move g: nabz.Gemini<T>, move m: nabz.FakeGemini, script: Vec<nabz.Step>, net: nabz.Network = nabz.Network {}) -> (nabz.Report<nabz.Gemini<T>>, nabz.FakeGemini) {
+    nabz.simulate_with<nabz.Gemini<T>, nabz.FakeGemini>(move g, move m, script, net)
+}
+
+priv fn loudness(pcm: [i16]) -> f64 {
+    let sum = 0.0
+    for s in pcm { sum += s.to_f64() * s.to_f64() }
+    (sum / pcm.len().to_f64()).sqrt()
+}
+
+test "24 kHz becomes 8 kHz: speech stays, what a phone cannot carry goes" {
+    let two_pi: f64 = 6.283185307179586
+    for hz in [300u64, 1000, 3000, 5000, 7000, 11_000] {
+        let pcm: Vec<i16> = [((two_pi * hz.to_f64() * i.to_f64() / 24_000.0).sin() * 10_000.0).to_i64().to_i16() for i in 0..24_000u64]
+        let s = nabz.Slower.new()
+        // In uneven pieces, as a network delivers them.
+        let out: Vec<i16> = []
+        let at: u64 = 0
+        let size: u64 = 1
+        while at < pcm.len() {
+            let to = if at + size < pcm.len() { at + size } else { pcm.len() }
+            for x in s.feed(pcm.view_of()[at..to]) { out.push(x) }
+            at = to
+            size = size * 7 % 1009 + 1
+        }
+        assert out.len() == 8000
+        let level = loudness(out.view_of()[100..8000])
+        if hz <= 3000 { assert level > 6500.0 && level < 7600.0 } else { assert level < 30.0 }
+    }
+}
+
+test "the model greets, listens and answers" {
+    let (r, m) = talk(clinic(), nabz.FakeGemini.new(), [.Listen, .Talk { ms: 2000 }, .Wait { ms: 1500 }, .Listen, .Talk { ms: 1500 }, .Wait { ms: 1500 }, .Listen])
+    for f in m.faults { dbg(f.clone()) }
+    assert m.faults.len() == 0
+    assert m.told.len() == 1
+    assert m.turns.len() == 2
+    // All of what was said reached it, with a little sound around it.
+    assert m.turns[0] >= 2000 && m.turns[0] < 3300
+    assert r.reply_ms.len() == 2 && r.slowest_reply_ms() < 1200
+    assert r.agent.said.len() == 1
+}
+
+test "interrupting silences the agent at once, late audio included" (seed: u64) {
+    let m = nabz.FakeGemini { answer_ms: 8000, think_ms: 300 + seed * 40, ..nabz.FakeGemini.new() }
+    let (r, back) = talk(clinic(), move m, [.TalkOver { after_ms: 100 + seed * 90, ms: 1500 }, .Wait { ms: 3000 }, .Listen])
+    assert back.faults.len() == 0
+    assert r.interruptions() == 1
+    assert r.both_ms <= 400
+    // Between the interruption and the end of the caller's sentence, nothing is said.
+    let cut: u64 = 0
+    let stopped: u64 = 0
+    for x in r.log {
+        match x.what {
+            .AgentCutOff { .. } => cut = x.at_ms
+            .CallerStops => stopped = x.at_ms
+            .AgentStarts { .. } => assert cut == 0 || (stopped > cut && x.at_ms > stopped)
+            _ => {}
+        }
+    }
+    assert back.turns.len() == 1 && back.turns[0] >= 1500
+}
+
+test "hmm is not a turn" {
+    let (r, m) = talk(clinic(), nabz.FakeGemini { answer_ms: 6000, ..nabz.FakeGemini.new() }, [.TalkOver { after_ms: 1500, ms: 160 }, .Listen])
+    assert m.turns.len() == 0
+    assert r.interruptions() == 0
+}
+
+test "a broken connection is made again, and the conversation goes on" {
+    let m = nabz.FakeGemini { cuts: [6000, 14_000], ..nabz.FakeGemini.new() }
+    let (r, back) = talk(clinic(), move m, [.Listen, .Wait { ms: 4000 }, .Talk { ms: 2000 }, .Wait { ms: 1500 }, .Listen, .Wait { ms: 3000 }, .Talk { ms: 2000 }, .Wait { ms: 1500 }, .Listen])
+    assert back.faults.len() == 0
+    assert back.links == 3
+    assert back.resumed == 2
+    assert r.reply_ms.len() == 2
+}
+
+test "a sentence cut in half by a broken connection still arrives whole" {
+    let m = nabz.FakeGemini { cuts: [6000], ..nabz.FakeGemini.new() }
+    let (r, back) = talk(clinic(), move m, [.Wait { ms: 5000 }, .Talk { ms: 2400 }, .Wait { ms: 1500 }, .Listen])
+    assert back.faults.len() == 0 && back.links == 2
+    assert back.turns.len() == 1 && back.turns[0] >= 2400
+    assert r.reply_ms.len() == 1
+}
+
+test "no model: the caller hears a sorry and is not left waiting" {
+    let (r, _) = talk(clinic(), nabz.FakeGemini { refuses: true, ..nabz.FakeGemini.new() }, [.Wait { ms: 60_000 }])
+    assert r.log[r.log.len() - 1].what is .AgentHangsUp
+    assert r.ms < 5000
+}
+
+test "a model that never answers does not keep the caller for ever" {
+    let (r, _) = talk(clinic(), nabz.FakeGemini { mute: true, ..nabz.FakeGemini.new() }, [.Wait { ms: 2000 }, .Talk { ms: 1500 }, .Wait { ms: 90_000 }])
+    assert r.log[r.log.len() - 1].what is .AgentHangsUp
+    assert r.ms < 40_000
+}
+
+test "a caller who puts the phone down is let go" {
+    let (r, m) = talk(clinic(), nabz.FakeGemini.new(), [.Listen, .Wait { ms: 90_000 }])
+    assert m.told.len() == 3
+    assert r.log[r.log.len() - 1].what is .AgentHangsUp
+}
+
+priv struct Diary { booked: Vec<str> }
+impl nabz.Tools for Diary {
+    fn list(_t: Self) -> Vec<nabz.Tool> { [nabz.Tool { name: "book", about: "Books a visit", args: "{\"type\":\"object\",\"properties\":{\"day\":{\"type\":\"string\"}}}" }] }
+    fn run(mut t: Self, name: str, args: [u8]) -> str {
+        if name != "book" { return "there is no such tool" }
+        let day = std.json.Cursor.new(args).str_or("day", "") catch { std.json.Bad { .. } => "" }
+        t.booked.push(day.clone())
+        "booked \"$day\""
+    }
+}
+
+test "the model books a visit" {
+    let g = nabz.Gemini.with_tools<Diary>(nabz.GeminiConfig { instructions: "x" }, Diary { booked: [] })
+    let m = nabz.FakeGemini { tool_turn: 2, tool: "book", tool_args: "{\"day\":\"शुक्रवार\"}", ..nabz.FakeGemini.new() }
+    let (r, back) = talk<Diary>(move g, move m, [.Listen, .Talk { ms: 1500 }, .Wait { ms: 1500 }, .Listen])
+    assert back.faults.len() == 0
+    assert r.agent.tools.booked == ["शुक्रवार"]
+    assert back.results.len() == 1 && back.results[0].contains("call-1")
+}
+
+test "the model says goodbye and hangs up" {
+    let m = nabz.FakeGemini { tool_turn: 2, tool: "hang_up", ..nabz.FakeGemini.new() }
+    let (r, _) = talk(clinic(), move m, [.Listen, .Talk { ms: 1500 }, .Wait { ms: 20_000 }])
+    let n = r.log.len()
+    assert r.log[n - 1].what is .AgentHangsUp
+    // The goodbye was heard to its end first.
+    assert r.log[n - 2].what is .AgentStops { .. }
+    assert r.ms < 13_000
+}
+
+test "any bytes from the model are survived" (_seed: u64, mut t: std.Tape) {
+    let g = clinic()
+    let reply = nabz.Reply { ops: [], next: 1, talking: false }
+    nabz.Agent.inbox<nabz.Gemini<nabz.NoTools>>(mut g, t.bytes(200), mut reply)
+    let good = std.bytes.of_str("{\"serverContent\":{\"modelTurn\":{\"parts\":[{\"inlineData\":{\"data\":\"AAAA\"}}]},\"turnComplete\":true}}").view_of().to_vec()
+    good[t.pick(good.len())] = t.pick(256).to_u8()
+    nabz.Agent.inbox<nabz.Gemini<nabz.NoTools>>(mut g, good, mut reply)
+    assert g.said.len() == 0
+}
+
+test "random calls with a random model break no rule" (seed: u64) {
+    let rng = seed * 104_729 + 11
+    let script: Vec<nabz.Step> = []
+    for _ in 0..3 + roll(mut rng) % 12 {
+        let ms = 100 + roll(mut rng) % 4000
+        script.push(match roll(mut rng) % 5 {
+            0 | 1 => .Talk { ms }
+            2 => .Wait { ms }
+            3 => .Listen
+            _ => .TalkOver { after_ms: ms / 2, ms }
+        })
+    }
+    let cuts: Vec<u64> = []
+    let at: u64 = 0
+    for _ in 0..roll(mut rng) % 4 {
+        at += roll(mut rng) % 15_000
+        cuts.push(at)
+    }
+    let m = nabz.FakeGemini { think_ms: roll(mut rng) % 5000, answer_ms: 100 + roll(mut rng) % 9000, cuts: move cuts, ..nabz.FakeGemini.new() }
+    let net = nabz.Network { noise: roll(mut rng) % 100, loss: roll(mut rng) % 20, delay_ms: roll(mut rng) % 300, seed }
+    let (_, back) = talk(clinic(), move m, script, net)
+    for f in back.faults { dbg(f.clone()) }
+    assert back.faults.len() == 0
+}

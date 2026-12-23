@@ -1,0 +1,64 @@
+namespace nabz
+
+priv const TAPS: u64 = 96
+
+/// Turns 24 kHz speech, which most voice models produce, into 8 kHz phone audio, a piece at a time.
+///
+/// A phone line cannot carry anything above 4 kHz, and simply dropping samples would fold those
+/// sounds back as a metallic ring. This filters them out first.
+pub struct nabz.Slower {
+    priv taps: Vec<f64>,
+    priv past: Vec<f64>,
+    priv skip: u64,
+    /// The first byte of a sample whose second byte is in the next piece.
+    priv odd: Option<u8>,
+}
+
+pub fn nabz.Slower.new() -> nabz.Slower {
+    let pi: f64 = 3.141592653589793
+    let taps: Vec<f64> = []
+    let sum = 0.0
+    for i in 0..TAPS {
+        let t = i.to_f64() - (TAPS - 1).to_f64() / 2.0
+        // Cut off at 3.5 kHz: 0.2917 of the 12 kHz the input can hold.
+        let x = pi * t * 0.2917
+        let w = 0.42 - 0.5 * (2.0 * pi * i.to_f64() / (TAPS - 1).to_f64()).cos() + 0.08 * (4.0 * pi * i.to_f64() / (TAPS - 1).to_f64()).cos()
+        let h = x.sin() / x * w
+        taps.push(h)
+        sum += h
+    }
+    nabz.Slower { taps: [h / sum for h in taps], past: [0.0 for _ in 0..TAPS - 1], skip: 0, odd: .None }
+}
+
+/// Takes 24 kHz samples and returns the 8 kHz samples they complete.
+pub fn nabz.Slower.feed(mut s: nabz.Slower, pcm: [i16]) -> Vec<i16> {
+    for x in pcm { s.past.push(x.to_f64()) }
+    let out: Vec<i16> = Vec.with_capacity(pcm.len() / 3 + 1)
+    let at = s.skip
+    while at + TAPS <= s.past.len() {
+        let y = 0.0
+        for i in 0..TAPS { y += s.past[at + i] * s.taps[i] }
+        out.push(to_sample(y))
+        at += 3
+    }
+    let keep = s.past.len() - (TAPS - 1)
+    s.skip = at - keep
+    for i in 0..TAPS - 1 { s.past[i] = s.past[keep + i] }
+    s.past.truncate(TAPS - 1)
+    out
+}
+
+/// The same for raw little-endian bytes, which may be cut in the middle of a sample.
+pub fn nabz.Slower.feed_bytes(mut s: nabz.Slower, bytes: [u8]) -> Vec<i16> {
+    let pcm: Vec<i16> = Vec.with_capacity(bytes.len / 2 + 1)
+    for b in bytes {
+        if s.odd is .Some(low) {
+            let v = b.to_i32() * 256 + low.to_i32()
+            pcm.push((if v >= 32_768 { v - 65_536 } else { v }).to_i16())
+            s.odd = .None
+        } else {
+            s.odd = .Some(b)
+        }
+    }
+    s.feed(pcm)
+}

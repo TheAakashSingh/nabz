@@ -1,0 +1,218 @@
+namespace nabz.live
+
+/// Where the model is.
+pub struct nabz.live.Uplink {
+    /// A `wss://` address.
+    pub url: str,
+    /// Sent when connecting. This is where a key belongs: never in the address, which gets logged.
+    pub headers: Vec<(str, str)>,
+    pub connect_ms: u64 = 5000,
+    /// Certificates to trust instead of the system's, as PEM, and leave to dial private addresses.
+    /// Only for testing against a server of your own.
+    pub test_roots: str = "",
+}
+
+/// Gemini's Live API. Get a key at https://aistudio.google.com/apikey.
+pub fn nabz.live.gemini(api_key: str) -> nabz.live.Uplink {
+    nabz.live.Uplink {
+        url: "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent",
+        headers: [("x-goog-api-key", api_key.clone())],
+    }
+}
+
+priv const MS: u64 = 1_000_000
+priv const SECOND: u64 = 1_000_000_000
+priv const RETRY_NS: u64 = 500 * MS
+
+/// Answers phone calls until the process stops, with one connection to the model for each call.
+///
+/// The addresses and the safety rules are those of `nabz.serve`. Up to `max_calls` calls, and at
+/// most 200, are answered at once; each has a task of its own, so a slow model on one call does
+/// not touch the others. Give it `std.tasks.PoolTasks` in `main`.
+pub fn nabz.live.serve<A: nabz.Agent>(cfg: nabz.ServeConfig, up: nabz.live.Uplink, make: () -> A)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError, nabz.BadConfig } {
+    let host = nabz.public_host(cfg)?
+    let roots = (if up.test_roots == "" { try { tls.TrustStore.system()? } catch { _ => fail nabz.BadConfig { why: "no system certificates found" } } } else { try { tls.TrustStore.from_pem(std.bytes.of_str(up.test_roots).view_of())? } catch { _ => fail nabz.BadConfig { why: "test_roots is not a PEM certificate" } } })
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x7f00_0001), cfg.port)
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 256 })?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let calls = std.sync.Atomic.new(0u64)
+    let limit = if cfg.max_calls < 200 { cfg.max_calls } else { 200 }
+    provide { http.DnsLookup } {
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            // A few more than there may be calls, so webhooks are answered even when all are busy.
+            for _ in 0..limit + 8 {
+                let t: std.tasks.Task<(), std.tasks.NoError> = fork { worker<A>(listener, cfg, host, up, roots, calls, limit, make) }
+                tasks.push_linear(move t)
+            }
+            for t in move tasks { std.tasks.Task.join_ok<()>(move t) }
+        }
+    }
+}
+
+priv fn worker<A: nabz.Agent>(listener: std.os.Fd, cfg: nabz.ServeConfig, host: str, up: nabz.live.Uplink, roots: tls.TrustStore, calls: std.sync.Atomic<u64>, limit: u64, make: () -> A)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.sys.Stdio } {
+    while true {
+        if wait_readable(listener, SECOND) {
+            let fd = std.sys.Net.accept_nonblocking(listener) catch { std.sys.IoError { .. } => continue }
+            answer<A>(move fd, cfg, host, up, roots, calls, limit, make)
+        }
+    }
+}
+
+/// Waits until there is something to read, or for `ns`.
+priv fn wait_readable(fd: std.os.Fd, ns: u64) -> bool needs { std.sys.Poll } {
+    try {
+        let p = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut p) }
+        std.sys.Poll.register_fd(mut p, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+        let events: Vec<std.sys.PollEvent> = []
+        std.sys.Poll.wait(mut p, mut events, .Some(ns))? > 0
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("nabz: $text") }
+
+/// Looks after one connection from Twilio, and the model's side of it, until both are done.
+priv fn answer<A: nabz.Agent>(move fd: std.os.Fd, cfg: nabz.ServeConfig, host: str, up: nabz.live.Uplink, roots: tls.TrustStore, calls: std.sync.Atomic<u64>, limit: u64, make: () -> A)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.sys.Stdio } {
+    defer std.sys.Net.close_quiet(move fd)
+    let s = nabz.Session.new<A>()
+    let counted = false
+    let seen = std.sys.Clock.now()
+    let try_at: u64 = 0
+    let link: Option<http.WsConn> = .None
+    loop {
+        let now = std.sys.Clock.now()
+        // 1. The phone side.
+        let got = read_some(fd, mut s.rx)
+        if got < 0 { break }
+        if got > 0 { seen = now }
+        if now > seen + (if s.is_call() { 30 * SECOND } else { 10 * SECOND }) { break }
+        s.work(cfg, host, calls.load(.Relaxed) >= limit, make)
+        if s.is_call() && !counted {
+            counted = true
+            let _ = calls.fetch_add(1, .Relaxed)
+        }
+        // 2. The model's side.
+        if s.has_agent() && link is .None && now >= try_at {
+            put(mut link, dial(up, roots))
+            s.linked(link is .Some(_))
+            try_at = std.sys.Clock.now() + RETRY_NS
+        }
+        if link is .Some(_) {
+            let whole = std.mem.replace<Option<http.WsConn>>(mut link, .None)
+            if move whole is .Some(ws) {
+                let alive = exchange<A>(mut ws, mut s)
+                if alive {
+                    put(mut link, .Some(move ws))
+                } else {
+                    http.WsConn.abort(move ws)
+                    s.linked(false)
+                    try_at = std.sys.Clock.now() + RETRY_NS
+                }
+            }
+        } else if got == 0 {
+            let _ = wait_readable(fd, 50 * MS)
+        }
+        // 3. What both of them led to.
+        if !write_some(fd, mut s.tx) { break }
+        if s.is_done() && s.tx.len() == 0 {
+            linger(fd)
+            break
+        }
+    }
+    if counted { let _ = calls.fetch_sub(1, .Relaxed) }
+    s.lost()
+    if move link is .Some(ws) { http.WsConn.close(move ws, http.WsClose.normal(), 200) }
+}
+
+/// Lets the last bytes arrive. Closing while the caller's audio is still coming in would make the
+/// system throw them away.
+priv fn linger(fd: std.os.Fd) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let _ = try std.sys.Net.shutdown_write(fd)
+    let until = std.sys.Clock.now() + SECOND
+    let junk = std.bytes.Bytes.new()
+    while std.sys.Clock.now() < until {
+        junk.clear()
+        if !wait_readable(fd, 100 * MS) { continue }
+        if read_some(fd, mut junk) < 0 { return }
+    }
+}
+
+/// Keeps `now` in `link`, closing what was there.
+priv fn put(mut link: Option<http.WsConn>, move now: Option<http.WsConn>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let old = std.mem.replace<Option<http.WsConn>>(mut link, move now)
+    if move old is .Some(ws) { http.WsConn.abort(move ws) }
+}
+
+/// Reads what is there. Returns -1 when the other side is gone.
+priv fn read_some(fd: std.os.Fd, mut rx: std.bytes.Bytes) -> i64 needs { std.sys.Net } {
+    match (try std.sys.Net.recv_upto(fd, mut rx, 65_536)) {
+        .Ok(n) => if n == 0 { -1 } else { n.to_i64() }
+        .Err(e) => if e.kind is .WouldBlock { 0 } else { -1 }
+    }
+}
+
+priv fn write_some(fd: std.os.Fd, mut tx: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    while tx.len() > 0 {
+        let none: [u8; 0] = []
+        match (try std.sys.Net.send_vectored2(fd, tx.view_of(), none)) {
+            .Ok(n) => tx.consume(n)
+            // Try again next time round, unless far too much is waiting.
+            .Err(e) => return e.kind is .WouldBlock && tx.len() < 16 * 1024 * 1024
+        }
+    }
+    true
+}
+
+priv fn dial(up: nabz.live.Uplink, roots: tls.TrustStore) -> Option<http.WsConn>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.sys.Stdio } {
+    let cfg = http.WsDialConfig { allow_private_ips: up.test_roots != "", connect_timeout_ms: up.connect_ms }
+    try { .Some(http.WsConn.connect_with_roots(up.url, up.headers, .None, cfg, roots)?) } catch {
+        err => {
+            say("cannot reach the model: ${std.text.show(err)}")
+            .None
+        }
+    }
+}
+
+/// Carries messages both ways for at most 10 ms. Returns false once the connection is gone.
+priv fn exchange<A: nabz.Agent>(mut ws: http.WsConn, mut s: nabz.Session<A>) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    try {
+        for text in move s.outbox() { ws.send_text(text, std.sys.Clock.now() + 2 * SECOND)? }
+        let until = std.sys.Clock.now() + 10 * MS
+        while std.sys.Clock.now() < until {
+            let event = ws.next_event(until)? ?? return false
+            match move event {
+                // Gemini sends its JSON in binary frames.
+                .Message(m) => match move m {
+                    .Text(t) => s.inbox(std.bytes.of_str(t).view_of())
+                    .Binary(b) => s.inbox(b)
+                }
+                .Closed(how) => {
+                    say("the model closed the connection: ${std.text.show(how)}")
+                    return false
+                }
+                .Opened { .. } | .Ping(_) | .Pong(_) => {}
+            }
+        }
+        true
+    } catch {
+        http.WsConnError.Transport(why) => {
+            if why is .Timeout { .. } { return true }
+            say("lost the model: ${std.text.show(why)}")
+            false
+        }
+        http.WsConnError.Protocol(why) => {
+            say("lost the model: ${std.text.show(why)}")
+            false
+        }
+    }
+}

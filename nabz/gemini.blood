@@ -1,0 +1,335 @@
+namespace nabz
+
+/// Something your agent can do for the caller, described for the model.
+@derive(std.Eq, std.Show)
+pub struct nabz.Tool {
+    /// Letters, digits and `_`.
+    pub name: str,
+    /// When to use it, in plain words.
+    pub about: str,
+    /// JSON Schema for the arguments, such as `{"type":"object","properties":{"day":{"type":"string"}}}`.
+    /// Leave empty when there are none.
+    pub args: str = "",
+}
+
+/// What the model may do during a call. One value is made for each call.
+pub trait nabz.Tools {
+    fn list(_t: Self) -> Vec<nabz.Tool> from {} { [] }
+    /// Runs the tool `name` with `args`, a JSON object, and returns the result in words or JSON text.
+    /// This happens on the call's own time, so it must be quick.
+    fn run(mut _t: Self, _name: str, _args: [u8]) -> str from {} { "there is no such tool" }
+}
+
+/// For an agent that only talks.
+@derive(Copy)
+pub struct nabz.NoTools {}
+impl nabz.Tools for nabz.NoTools {}
+
+@derive(std.Eq, std.Show)
+pub struct nabz.GeminiConfig {
+    pub model: str = "gemini-4-live",
+    /// Who the agent is, what it knows and how it should speak.
+    pub instructions: str,
+    /// One of Gemini's voices, such as `Kore`. Empty for its own choice.
+    pub voice: str = "",
+    /// What the model is told when somebody picks up, so that it speaks first. Empty to wait.
+    pub opening: str = "The phone has just been answered. Greet the caller in one short sentence.",
+    /// What it is told when nobody has spoken for a while.
+    pub nudge: str = "The caller has been silent for a while. Ask briefly if they are still there.",
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum nabz.Who { Caller, Agent }
+
+/// Something said on the call, as the model wrote it down.
+@derive(std.Eq, std.Show)
+pub struct nabz.Said {
+    pub who: nabz.Who,
+    pub text: str,
+}
+
+@derive(Copy, std.Eq)
+priv enum Link { Down, Opening, Ready }
+
+/// What the caller is doing, as far as the model knows.
+@derive(Copy, std.Eq)
+priv enum Turn {
+    Silent,
+    /// Speaking over the agent, but perhaps only "hmm". The model is not told yet.
+    Maybe,
+    Speaking,
+}
+
+/// An agent that hands the conversation to Gemini's Live API: speech in, speech out.
+///
+/// It is as pure as everything else here. `outbox` and `inbox` carry the messages, so a test can
+/// put [[nabz.FakeGemini]] at the other end, and `live/` puts the real one there.
+///
+/// nabz decides when the caller starts and stops speaking, not the model. That way the agent
+/// falls silent the moment it is interrupted, and "hmm" does not interrupt it.
+pub struct nabz.Gemini<T> {
+    /// What was said, in order.
+    pub said: Vec<nabz.Said>,
+    pub tools: T,
+    priv cfg: nabz.GeminiConfig,
+    priv link: Link,
+    priv out: Vec<str>,
+    /// Everything the model was told in the turn it has not answered yet. If the connection breaks,
+    /// the next one starts by hearing it again, so the caller need not repeat themselves.
+    priv unanswered: Vec<str>,
+    priv turn: Turn,
+    /// The last moments of sound, so the first syllable is not lost.
+    priv recent: Vec<i16>,
+    /// The model is producing an answer.
+    priv answering: bool,
+    /// The clip its answer is played in, or 0.
+    priv clip: u64,
+    /// The caller has finished and the model owes an answer.
+    priv owed: bool,
+    /// What still arrives belongs to an answer that was interrupted.
+    priv stale: bool,
+    priv slower: nabz.Slower,
+    priv resume: str,
+    priv opened: bool,
+    priv fails: u64,
+    /// Times it was told that the caller is silent, since they last did something.
+    priv nudges: u64,
+    priv now: u64,
+    /// When to leave after `hang_up`, even if the model never finishes. 0 is not leaving.
+    priv leave_by: u64,
+}
+
+/// Sound kept from before the caller was noticed: 200 ms, plus the time it takes to notice.
+priv const LEAD: u64 = 16 * FRAME
+/// Messages kept in case the connection breaks: a minute of speech.
+priv const MAX_KEPT: u64 = 3000
+priv const MAX_FAILS: u64 = 4
+
+pub fn nabz.Gemini.new(cfg: nabz.GeminiConfig) -> nabz.Gemini<nabz.NoTools> { nabz.Gemini.with_tools(cfg, nabz.NoTools {}) }
+
+pub fn nabz.Gemini.with_tools<T: nabz.Tools>(cfg: nabz.GeminiConfig, move tools: T) -> nabz.Gemini<T> {
+    nabz.Gemini<T> {
+        said: [], tools: move tools, cfg: cfg.clone(), link: .Down, out: [], unanswered: [], turn: .Silent, recent: [], answering: false, clip: 0,
+        owed: false, stale: false, slower: nabz.Slower.new(), resume: "", opened: false, fails: 0, nudges: 0, now: 0, leave_by: 0,
+    }
+}
+
+/// `s` as a JSON string, with its quotes.
+priv fn quoted(s: str) -> str { std.json.encode(s) }
+
+/// The first message on every connection.
+priv fn setup<T: nabz.Tools>(g: nabz.Gemini<T>) -> str {
+    let model = quoted("models/${g.cfg.model}")
+    let voice = if g.cfg.voice == "" { "" } else {
+        let name = quoted(g.cfg.voice)
+        ",\"speechConfig\":{\"voiceConfig\":{\"prebuiltVoiceConfig\":{\"voiceName\":$name}}}"
+    }
+    let rules = quoted("${g.cfg.instructions}\n\nYou are speaking on a phone call. Keep answers short and natural. Never use lists, symbols or formatting. When the conversation is over, say goodbye and then call hang_up.")
+    let tools = "{\"name\":\"hang_up\",\"description\":\"Ends the phone call. Say goodbye first.\"}"
+    for t in nabz.Tools.list<T>(g.tools) {
+        let name = quoted(t.name)
+        let about = quoted(t.about)
+        let args = if t.args == "" { "" } else { ",\"parameters\":${t.args}" }
+        tools.push(",{\"name\":$name,\"description\":$about$args}")
+    }
+    let resume = if g.resume == "" { "{}" } else { "{\"handle\":${quoted(g.resume)}}" }
+    "{\"setup\":{\"model\":$model,\"generationConfig\":{\"responseModalities\":[\"AUDIO\"]$voice},\"systemInstruction\":{\"parts\":[{\"text\":$rules}]},\"tools\":[{\"functionDeclarations\":[$tools]}],\"realtimeInputConfig\":{\"automaticActivityDetection\":{\"disabled\":true}},\"inputAudioTranscription\":{},\"outputAudioTranscription\":{},\"contextWindowCompression\":{\"slidingWindow\":{}},\"sessionResumption\":$resume}}"
+}
+
+/// Tells the model part of a turn.
+priv fn send_model<T: nabz.Tools>(mut g: nabz.Gemini<T>, move text: str) {
+    if g.link is .Ready { g.out.push(text.clone()) }
+    if g.unanswered.len() < MAX_KEPT { g.unanswered.push(text) }
+}
+
+priv fn send_words<T: nabz.Tools>(mut g: nabz.Gemini<T>, words: str) {
+    if words == "" { return }
+    let text = quoted(words)
+    send_model(mut g, "{\"realtimeInput\":{\"text\":$text}}")
+    g.owed = true
+}
+
+priv fn send_sound<T: nabz.Tools>(mut g: nabz.Gemini<T>, pcm: [i16]) {
+    let bytes: Vec<u8> = Vec.with_capacity(pcm.len() * 2)
+    for s in pcm {
+        let v = (s.to_i32() + 65_536).to_u32()
+        bytes.push((v & 0xff).to_u8())
+        bytes.push(((v >> 8) & 0xff).to_u8())
+    }
+    let data = std.enc.base64_str(bytes, std.enc.Base64.Standard)
+    send_model(mut g, "{\"realtimeInput\":{\"audio\":{\"mimeType\":\"audio/pcm;rate=8000\",\"data\":\"$data\"}}}")
+}
+
+/// The caller really is speaking: tell the model, starting from just before they began.
+priv fn begin<T: nabz.Tools>(mut g: nabz.Gemini<T>) {
+    g.turn = .Speaking
+    // The model drops the rest of its answer, but some of it is already on its way here.
+    if g.answering { g.stale = true }
+    g.owed = false
+    g.nudges = 0
+    if g.link is .Ready { g.unanswered = [] }
+    send_model(mut g, "{\"realtimeInput\":{\"activityStart\":{}}}")
+    let sound = std.mem.replace(mut g.recent, [])
+    send_sound(mut g, sound)
+}
+
+/// The answer is complete, or will never be.
+priv fn finish_answer<T: nabz.Tools>(mut g: nabz.Gemini<T>, mut reply: nabz.Reply) {
+    g.answering = false
+    g.slower = nabz.Slower.new()
+    if g.clip > 0 { reply.close(g.clip) }
+    g.clip = 0
+}
+
+priv fn write_down<T: nabz.Tools>(mut g: nabz.Gemini<T>, who: nabz.Who, text: str) {
+    if text == "" { return }
+    let n = g.said.len()
+    if n > 0 && g.said[n - 1].who == who {
+        g.said[n - 1].text.push(text)
+    } else {
+        g.said.push(nabz.Said { who, text: text.clone() })
+    }
+}
+
+/// Three falling notes: a sorry that needs no language.
+priv fn give_up(mut reply: nabz.Reply) {
+    for hz in [440u64, 370, 311] { let _ = reply.play(nabz.tone(hz, 220, 2500)) }
+    reply.hang_up()
+}
+
+impl<T: nabz.Tools> nabz.Agent for nabz.Gemini<T> {
+    fn on(mut g: Self, move event: nabz.Event, mut reply: nabz.Reply) {
+        match move event {
+            .Answered { .. } => send_words(mut g, g.cfg.opening.clone())
+            .SpeechStarted => if reply.is_talking() { g.turn = .Maybe } else { begin(mut g) }
+            .Interrupted { .. } => {
+                g.clip = 0
+                if g.turn is .Maybe { begin(mut g) }
+            }
+            .Heard { .. } => {
+                if g.turn is .Speaking {
+                    send_model(mut g, "{\"realtimeInput\":{\"activityEnd\":{}}}")
+                    g.owed = true
+                }
+                g.turn = .Silent
+            }
+            .Key { digit } => {
+                g.nudges = 0
+                send_words(mut g, "The caller pressed the key $digit.")
+            }
+            .Quiet { times } => {
+                // Silence because the model is slow is not the caller's fault.
+                if g.owed || !(g.link is .Ready) { if times >= 3 { give_up(mut reply) } } else if g.nudges < 2 {
+                    g.nudges += 1
+                    send_words(mut g, g.cfg.nudge.clone())
+                } else {
+                    reply.hang_up()
+                }
+            }
+            .Played { .. } | .Ended => {}
+        }
+    }
+
+    fn tick(mut g: Self, now_ms: u64, pcm: [i16], mut reply: nabz.Reply) {
+        g.now = now_ms
+        if g.leave_by > 0 && now_ms >= g.leave_by { reply.hang_up() }
+        if g.turn is .Speaking {
+            send_sound(mut g, pcm)
+            return
+        }
+        for s in pcm { g.recent.push(s) }
+        // While the caller may be interrupting, keep everything since they began.
+        if g.turn is .Maybe {
+            if !reply.is_talking() { begin(mut g) }
+        } else if g.recent.len() > 4 * LEAD {
+            keep_last(mut g.recent, LEAD)
+        }
+    }
+
+    fn outbox(mut g: Self) -> Vec<str> { std.mem.replace(mut g.out, []) }
+
+    fn linked(mut g: Self, up: bool, mut reply: nabz.Reply) {
+        finish_answer(mut g, mut reply)
+        g.stale = false
+        g.out = []
+        if up {
+            g.link = .Opening
+            let first = setup(g)
+            g.out.push(first)
+            return
+        }
+        g.link = .Down
+        g.fails += 1
+        if g.fails == MAX_FAILS { give_up(mut reply) }
+    }
+
+    fn inbox(mut g: Self, text: [u8], mut reply: nabz.Reply) {
+        read_gemini(mut g, text, mut reply) catch { std.json.Bad { .. } => {} }
+    }
+}
+
+priv fn read_gemini<T: nabz.Tools>(mut g: nabz.Gemini<T>, text: [u8], mut reply: nabz.Reply) fails { std.json.Bad } {
+    let c = std.json.Cursor.new(text)
+    if c.opt_field("setupComplete")? is .Some(_) {
+        g.link = .Ready
+        g.fails = 0
+        for m in g.unanswered { g.out.push(m.clone()) }
+    }
+    if c.opt_field("serverContent")? is .Some(s) {
+        if s.bool_or("interrupted", false)? {
+            finish_answer(mut g, mut reply)
+            g.stale = false
+        }
+        if s.opt_field("inputTranscription")? is .Some(t) { write_down(mut g, .Caller, t.str_or("text", "")?) }
+        if !g.stale && s.opt_field("outputTranscription")? is .Some(t) { write_down(mut g, .Agent, t.str_or("text", "")?) }
+        if s.opt_field("modelTurn")? is .Some(m) {
+            g.answering = true
+            if !g.stale && m.opt_field("parts")? is .Some(found) {
+                let parts = found
+                while parts.next_elem()? is .Some(part) {
+                    if part.opt_field("inlineData")? is .Some(d) {
+                        let raw = std.enc.base64_decode_vec(d.str_or("data", "")?, std.enc.Base64.Standard) ?? []
+                        let pcm = g.slower.feed_bytes(raw)
+                        if pcm.len() > 0 {
+                            g.owed = false
+                            if !(g.turn is .Speaking) { g.unanswered = [] }
+                            if g.clip == 0 { g.clip = reply.open() }
+                            reply.add(g.clip, pcm)
+                        }
+                    }
+                }
+            }
+        }
+        if s.bool_or("generationComplete", false)? { finish_answer(mut g, mut reply) }
+        if s.bool_or("turnComplete", false)? {
+            finish_answer(mut g, mut reply)
+            g.stale = false
+            if g.leave_by > 0 { reply.hang_up() }
+        }
+    }
+    if c.opt_field("sessionResumptionUpdate")? is .Some(u) {
+        let handle = u.str_or("newHandle", "")?
+        if handle != "" { g.resume = handle }
+    }
+    if c.opt_field("toolCall")? is .Some(t) {
+        if t.opt_field("functionCalls")? is .Some(found) {
+            let calls = found
+            while calls.next_elem()? is .Some(call) {
+                let name = call.str_or("name", "")?
+                let id = quoted(call.str_or("id", "")?)
+                let args: Vec<u8> = if call.opt_field("args")? is .Some(a) { a.raw()?.to_vec() } else { [123, 125] }
+                let result = if name == "hang_up" {
+                    // If the model says nothing more, this is how long the caller waits.
+                    g.leave_by = g.now + 6000
+                    "the call will end after your goodbye"
+                } else {
+                    nabz.Tools.run<T>(mut g.tools, name, args)
+                }
+                let named = quoted(name)
+                let said = quoted(result)
+                // Not part of the turn: a new connection would not know this call.
+                g.out.push("{\"toolResponse\":{\"functionResponses\":[{\"id\":$id,\"name\":$named,\"response\":{\"result\":$said}}]}}")
+            }
+        }
+    }
+}

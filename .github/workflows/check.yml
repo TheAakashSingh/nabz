@@ -6,7 +6,7 @@ permissions: { contents: read }
 jobs:
   check:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -16,5 +16,5 @@ jobs:
           curl -fsSLO https://github.com/anomalyco/blood/raw/v0.0.20/tools/install/install.sh
           sh install.sh --version 0.0.20
           rm install.sh
-      - run: pip install audioop-lts twilio websockets numpy
+      - run: pip install audioop-lts twilio websockets numpy cryptography
       - run: ./check.sh

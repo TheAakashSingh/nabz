@@ -1,0 +1,60 @@
+namespace receptionist
+
+/// The clinic's appointment book. A real one would be a database.
+struct Book { taken: Vec<str> }
+
+const INSTRUCTIONS: str = "You answer the phone at Asha Clinic, a small family clinic in Noida, India. Speak the caller's language: Hindi, English or a natural mix. You can check and book visits. Visits are at 10:00, 11:00, 16:00 and 17:00, Monday to Saturday. Ask for the day, the time and the caller's name, one at a time, and repeat them before you book. You are not a doctor: for medical questions offer a visit, and in an emergency tell the caller to ring 112 at once. Never invent anything you do not know."
+
+impl nabz.Tools for Book {
+    fn list(_b: Self) -> Vec<nabz.Tool> {
+        let slot = "\"day\":{\"type\":\"string\",\"description\":\"Weekday in English\"},\"time\":{\"type\":\"string\",\"enum\":[\"10:00\",\"11:00\",\"16:00\",\"17:00\"]}"
+        [
+            nabz.Tool { name: "check_visit", about: "Tells whether a time is free", args: "{\"type\":\"object\",\"properties\":{$slot},\"required\":[\"day\",\"time\"]}" },
+            nabz.Tool { name: "book_visit", about: "Books a visit, after the caller has confirmed it", args: "{\"type\":\"object\",\"properties\":{$slot,\"name\":{\"type\":\"string\"}},\"required\":[\"day\",\"time\",\"name\"]}" },
+        ]
+    }
+    fn run(mut b: Self, name: str, args: [u8]) -> str {
+        let c = std.json.Cursor.new(args)
+        let day = c.str_or("day", "") catch { std.json.Bad { .. } => "" }
+        let time = c.str_or("time", "") catch { std.json.Bad { .. } => "" }
+        if day == "" || time == "" { return "ask for the day and the time" }
+        let slot = "$day $time"
+        if b.taken.any({ t => t == slot }) { return "$slot is taken" }
+        if name == "book_visit" {
+            b.taken.push(slot.clone())
+            return "booked $slot"
+        }
+        "$slot is free"
+    }
+}
+
+fn answer() -> nabz.Gemini<Book> {
+    nabz.Gemini.with_tools<Book>(nabz.GeminiConfig { instructions: INSTRUCTIONS, voice: "Kore" }, Book { taken: ["Monday 10:00"] })
+}
+
+/// `GEMINI_API_KEY=... TWILIO_AUTH_TOKEN=... blood run -- https://your-tunnel.example`
+pub fn main() needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, nabz.BadConfig } {
+    let args = std.os.args()
+    let key = std.sys.Env.var("GEMINI_API_KEY") ?? ""
+    if key == "" { fail nabz.BadConfig { why: "set GEMINI_API_KEY (get one at https://aistudio.google.com/apikey)" } }
+    let up = nabz.live.gemini(key)
+    // For the tests: another address, and the certificate to expect there.
+    if std.sys.Env.var("NABZ_TEST_MODEL") is .Some(url) {
+        up.url = url
+        up.test_roots = std.sys.Fs.read_text(std.sys.Env.var("NABZ_TEST_ROOTS") ?? "")?
+    }
+    let cfg = nabz.ServeConfig { public_url: if args.len() > 0 { args[0].clone() } else { "" }, auth_token: std.sys.Env.var("TWILIO_AUTH_TOKEN") ?? "", max_calls: 50 }
+    std.sys.Stdio.eprintln("receptionist is listening on 127.0.0.1:3000")
+    provide { std.tasks.PoolTasks } { nabz.live.serve<nabz.Gemini<Book>>(cfg, up) { => answer() }? }
+}
+
+test "a visit is booked once" {
+    let m = nabz.FakeGemini.new()
+    m.tool_turn = 2
+    m.tool = "book_visit"
+    m.tool_args = "{\"day\":\"Friday\",\"time\":\"16:00\",\"name\":\"राहुल\"}"
+    let (r, model) = nabz.simulate_with<nabz.Gemini<Book>, nabz.FakeGemini>(answer(), move m, [.Listen, .Talk { ms: 2500 }, .Wait { ms: 1500 }, .Listen])
+    assert model.faults.len() == 0
+    assert model.results[0].contains("booked Friday 16:00")
+    assert r.agent.tools.taken.len() == 2
+}

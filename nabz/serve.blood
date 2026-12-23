@@ -1,0 +1,170 @@
+namespace nabz
+
+priv struct Conn<A> {
+    fd: Option<std.os.Fd>,
+    session: nabz.Session<A>,
+    seen_ns: u64,
+    want_write: bool,
+    /// Everything has been sent. What still arrives is thrown away until the other side closes too:
+    /// closing first, with audio still coming in, would lose the last bytes we sent.
+    ending: bool,
+}
+
+priv const LISTENER: u64 = 0xffff_fffe
+priv const SECOND: u64 = 1_000_000_000
+/// Time to send a request, or to take the last bytes of an answer.
+priv const SHORT_NS: u64 = 10 * SECOND
+/// A call sends audio 50 times a second. This long without any means it is gone.
+priv const CALL_NS: u64 = 30 * SECOND
+/// Twilio takes audio as fast as we send it. A peer that lets this much pile up is not Twilio.
+priv const MAX_TX: u64 = 16 * 1024 * 1024
+
+/// Answers phone calls until the process stops.
+///
+/// Point a Twilio number at `POST /voice`. Twilio then opens a WebSocket to `/media`, and `make`
+/// builds one agent for that call. `GET /health` answers `ok`. All calls share one thread, so an
+/// agent must not block. The server listens on 127.0.0.1 without TLS: put a tunnel or a proxy
+/// that speaks HTTPS in front of it.
+pub fn nabz.serve<A: nabz.Agent>(cfg: nabz.ServeConfig, make: () -> A)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { std.sys.IoError, nabz.BadConfig } {
+    let host = nabz.public_host(cfg)?
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x7f00_0001), cfg.port)
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 256 })?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
+
+    let conns = Vec.new_linear<Conn<A>>()
+    defer hang_up_all<A>(move conns)
+    let events: Vec<std.sys.PollEvent> = []
+    let swept = std.sys.Clock.now()
+    while true {
+        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(SECOND))?
+        let now = std.sys.Clock.now()
+        for ev in events {
+            let slot = ev.token.raw
+            if slot == LISTENER {
+                accept_all<A>(listener, mut poller, mut conns, now)
+                continue
+            }
+            if slot >= conns.len_linear() || conns[slot].fd is .None { continue }
+            let open = receive<A>(mut conns[slot], ev.readable || ev.hangup || ev.error)
+            if conns[slot].ending {
+                conns[slot].session.rx.clear()
+                if !open { drop_conn<A>(mut conns[slot], mut poller) }
+                continue
+            }
+            if open {
+                conns[slot].seen_ns = now
+                let full = busy_calls<A>(conns) >= cfg.max_calls
+                nabz.Session.work<A>(mut conns[slot].session, cfg, host, full, make)
+            }
+            if !open || !flush<A>(mut conns[slot], mut poller, slot) { drop_conn<A>(mut conns[slot], mut poller) }
+        }
+        if now >= swept + SECOND {
+            swept = now
+            for slot in 0..conns.len_linear() {
+                if conns[slot].fd is .None { continue }
+                let limit = if conns[slot].ending { SECOND } else if conns[slot].session.is_call() { CALL_NS } else { SHORT_NS }
+                if now > conns[slot].seen_ns + limit { drop_conn<A>(mut conns[slot], mut poller) }
+            }
+        }
+    }
+}
+
+priv fn hang_up_all<A: nabz.Agent>(move conns: Vec<Conn<A>>) needs { std.sys.Net } {
+    Vec.drain_with(move conns) { move c =>
+        let Conn { fd, .. } = move c
+        if move fd is .Some(f) { std.sys.Net.close_quiet(move f) }
+    }
+}
+
+priv fn busy_calls<A: nabz.Agent>(conns: Vec<Conn<A>>) -> u64 {
+    let n: u64 = 0
+    for c in conns { if c.session.is_call() && c.fd is .Some(_) { n += 1 } }
+    n
+}
+
+priv fn fresh<A: nabz.Agent>(move fd: std.os.Fd, now: u64) -> Conn<A> {
+    Conn<A> { fd: .Some(move fd), session: nabz.Session.new<A>(), seen_ns: now, want_write: false, ending: false }
+}
+
+priv fn accept_all<A: nabz.Agent>(listener: std.os.Fd, mut poller: std.sys.Poller, mut conns: Vec<Conn<A>>, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    for _ in 0..64 {
+        let fd = std.sys.Net.accept_nonblocking(listener) catch { std.sys.IoError { .. } => return }
+        let slot: u64 = 0
+        while slot < conns.len_linear() && conns[slot].fd is .Some(_) { slot += 1 }
+        // Far more open sockets than calls means somebody is only knocking.
+        if slot >= 4096 {
+            std.sys.Net.close_quiet(move fd)
+            return
+        }
+        if (try std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: slot }, std.sys.Interest.of(.Readable))) is .Err(_) {
+            std.sys.Net.close_quiet(move fd)
+            continue
+        }
+        if slot == conns.len_linear() {
+            conns.push_linear(fresh<A>(move fd, now))
+        } else {
+            // `drop_conn` left everything else in this slot empty.
+            if move std.mem.replace<Option<std.os.Fd>>(mut conns[slot].fd, .Some(move fd)) is .Some(old) { std.sys.Net.close_quiet(move old) }
+            conns[slot].session = nabz.Session.new<A>()
+            conns[slot].seen_ns = now
+        }
+    }
+}
+
+priv fn would_block(e: std.sys.IoError) -> bool { e.kind is .WouldBlock }
+
+/// Reads what has arrived. Returns false once the other side is gone.
+priv fn receive<A: nabz.Agent>(mut c: Conn<A>, readable: bool) -> bool needs { std.sys.Net } {
+    if !readable { return true }
+    let Option.Some(fd) = c.fd else { return false }
+    // At most this much per turn, so one busy connection cannot starve the others.
+    for _ in 0..8 {
+        match (try std.sys.Net.recv_upto(fd, mut c.session.rx, 16_384)) {
+            .Ok(n) => if n < 16_384 { return n > 0 }
+            .Err(e) => return would_block(e)
+        }
+    }
+    true
+}
+
+/// Sends what is waiting. Returns false when the connection should be closed.
+priv fn flush<A: nabz.Agent>(mut c: Conn<A>, mut poller: std.sys.Poller, slot: u64) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let Option.Some(fd) = c.fd else { return false }
+    while c.session.tx.len() > 0 {
+        let none: [u8; 0] = []
+        match (try std.sys.Net.send_vectored2(fd, c.session.tx.view_of(), none)) {
+            .Ok(n) => c.session.tx.consume(n)
+            .Err(e) => if would_block(e) { break } else { return false }
+        }
+    }
+    let left = c.session.tx.len()
+    if left > MAX_TX { return false }
+    if left == 0 && c.session.is_done() {
+        c.ending = true
+        let _ = try std.sys.Net.shutdown_write(fd)
+    }
+    if (left > 0) != c.want_write {
+        c.want_write = left > 0
+        let interest = std.sys.Interest.of(.Readable)
+        if c.want_write { interest = interest.with(.Writable) }
+        return (try std.sys.Poll.modify_fd(mut poller, fd.borrow(), std.sys.Token { raw: slot }, interest)) is .Ok(_)
+    }
+    true
+}
+
+priv fn drop_conn<A: nabz.Agent>(mut c: Conn<A>, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    c.session.lost()
+    c.session = nabz.Session.new<A>()
+    c.want_write = false
+    c.ending = false
+    if move std.mem.replace<Option<std.os.Fd>>(mut c.fd, .None) is .Some(fd) {
+        let _ = try std.sys.Poll.deregister_fd(mut poller, fd.borrow())
+        std.sys.Net.close_quiet(move fd)
+    }
+}

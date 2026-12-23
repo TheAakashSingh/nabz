@@ -75,9 +75,9 @@ test "a WebSocket frame survives being cut anywhere" {
 }
 
 test "the server refuses a configuration it cannot keep safe" {
-    let open = try host_of(nabz.ServeConfig { auth_token: "t" })
+    let open = try nabz.public_host(nabz.ServeConfig { auth_token: "t" })
     assert open is .Err(_)
-    let plain = try host_of(nabz.ServeConfig { public_url: "http://x.dev" })
+    let plain = try nabz.public_host(nabz.ServeConfig { public_url: "http://x.dev" })
     assert plain is .Err(_)
-    assert host_of(nabz.ServeConfig { public_url: "https://x.dev", auth_token: "t" })? == "x.dev"
+    assert nabz.public_host(nabz.ServeConfig { public_url: "https://x.dev", auth_token: "t" })? == "x.dev"
 }

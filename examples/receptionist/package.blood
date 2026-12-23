@@ -1,0 +1,8 @@
+Package {
+    name: "receptionist"
+    entry: "receptionist.main"
+    deps: [
+        Dep { name: "nabz", caps: [.Clock, .Net] }
+        Dep { name: "nabz.live", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+    ]
+}

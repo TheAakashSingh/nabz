@@ -4,7 +4,5 @@
 /// it asks for nothing. Only `serve.blood` touches the network and the clock.
 Package {
     name: "nabz"
-    version: "0.1.0"
-    src: "src"
-    caps: [.Clock, .Net]
+    version: "0.2.0"
 }
