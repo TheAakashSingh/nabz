@@ -35,6 +35,7 @@ Run the complete one, `examples/receptionist`:
 
 ```sh
 git clone https://github.com/TheAakashSingh/nabz && cd nabz/examples/receptionist
+blood pkg fetch
 GEMINI_API_KEY=... TWILIO_AUTH_TOKEN=... blood run -- https://calls.example.com
 ```
 

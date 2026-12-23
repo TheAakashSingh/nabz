@@ -7,6 +7,7 @@ export PATH="$HOME/.blood/bin:$PATH"
 bin=$(mktemp -d)
 trap 'rm -rf "$bin"' EXIT
 
+blood pkg fetch
 blood check
 blood test
 blood test -k "random" --engine native --release --seeds 0:500
