@@ -1,0 +1,302 @@
+namespace nabz
+
+/// Something that happened on the call.
+@derive(std.Eq, std.Show)
+pub enum nabz.Event {
+    /// The call is connected. Say hello here.
+    Answered { call: str, params: Vec<nabz.Param> },
+    /// The caller started to speak.
+    SpeechStarted,
+    /// The caller finished a sentence. `audio` is 8 kHz, `ms` is how long they spoke.
+    Heard { audio: Vec<i16>, ms: u64 },
+    /// The caller spoke over you. Your audio has already been stopped; they heard `heard_ms` of
+    /// `clip`, and `dropped` later clips were never played.
+    Interrupted { clip: u64, heard_ms: u64, dropped: u64 },
+    /// The caller heard `clip` to its end.
+    Played { clip: u64 },
+    /// The caller pressed a key.
+    Key { digit: str },
+    /// Nobody has said anything for a while. `times` counts up until somebody does.
+    Quiet { times: u64 },
+    /// The call is over. Nothing can be played any more.
+    Ended,
+}
+
+/// What answers the phone. One value is made for each call, so its fields are that call's memory.
+pub trait nabz.Agent {
+    /// Called when something happens. Use `reply` to answer.
+    fn on(mut a: Self, move event: nabz.Event, mut reply: nabz.Reply) from {};
+    /// Called every 20 ms with the call's clock. Collect work that finished elsewhere here.
+    fn tick(mut _a: Self, _now_ms: u64, mut _reply: nabz.Reply) from {} {}
+}
+
+priv enum Op {
+    Play { clip: u64, ulaw: Vec<u8> },
+    Stop,
+    Keys { digits: str },
+    HangUp,
+}
+
+/// What the agent wants to do. Steps happen in the order they were asked for.
+pub struct nabz.Reply {
+    priv ops: Vec<Op>,
+    priv next: u64,
+}
+
+/// Plays 8 kHz audio and returns the clip's number, which `Played` and `Interrupted` repeat.
+pub fn nabz.Reply.play(mut r: nabz.Reply, pcm: [i16]) -> u64 {
+    r.play_ulaw(nabz.to_ulaw(pcm))
+}
+
+/// Plays audio that is already mu-law, as many speech services return it.
+pub fn nabz.Reply.play_ulaw(mut r: nabz.Reply, move ulaw: Vec<u8>) -> u64 {
+    let clip = r.next
+    r.next += 1
+    r.ops.push(.Play { clip, ulaw: move ulaw })
+    clip
+}
+
+/// Stops talking at once and forgets everything queued.
+pub fn nabz.Reply.stop(mut r: nabz.Reply) { r.ops.push(.Stop) }
+
+/// Presses keys: `0-9`, `A-D`, `*`, `#`, and `w` or `W` for a half or whole second's wait.
+/// Anything else is left out.
+pub fn nabz.Reply.press(mut r: nabz.Reply, digits: str) {
+    let good = ""
+    for i in 0..digits.len {
+        let b = digits.byte(i)
+        if (b >= 48 && b <= 57) || (b >= 65 && b <= 68) || b == 42 || b == 35 || b == 119 || b == 87 { good.push(digits[i..i + 1]) }
+    }
+    if good != "" { r.ops.push(.Keys { digits: good }) }
+}
+
+/// Ends the call once everything queued has been heard. Goodbyes cannot be interrupted.
+pub fn nabz.Reply.hang_up(mut r: nabz.Reply) { r.ops.push(.HangUp) }
+
+/// What the phone side must do next.
+@derive(std.Eq, std.Show)
+pub enum nabz.Command {
+    Play { clip: u64, ulaw: Vec<u8> },
+    Clear,
+    Keys { digits: str },
+    HangUp,
+}
+
+/// How a call behaves.
+@derive(Copy, std.Eq, std.Show)
+pub struct nabz.LineConfig {
+    pub ear: nabz.EarConfig = nabz.EarConfig {},
+    /// The caller must speak this long over the agent before it stops, so "hmm" does not cut it off.
+    pub interrupt_ms: u64 = 240,
+    /// Whether the caller can interrupt at all.
+    pub can_interrupt: bool = true,
+    /// Silence before each `Quiet` event. 0 turns it off.
+    pub quiet_ms: u64 = 8000,
+}
+
+@derive(Copy)
+priv struct Playing { clip: u64, from: u64, ms: u64 }
+
+/// One phone call. It does no input or output and never looks at a clock: messages go in,
+/// commands come out, and time is whatever the audio says it is. That is what lets a test run ten
+/// minutes of conversation in a fraction of a second.
+pub struct nabz.Line<A> {
+    priv agent: A,
+    priv cfg: nabz.LineConfig,
+    priv ear: nabz.Ear,
+    priv now: u64 = 0,
+    priv started: bool = false,
+    priv over: bool = false,
+    priv leaving: bool = false,
+    priv leave_by: u64 = 0,
+    priv part: Vec<i16>,
+    priv playing: Vec<Playing>,
+    priv next_clip: u64 = 1,
+    priv calm_since: u64 = 0,
+    priv quiets: u64 = 0,
+}
+
+/// Longest hole in the audio that is filled in, frame by frame. After a longer one the clock jumps.
+priv const MAX_HOLE_MS: u64 = 2000
+
+pub fn nabz.Line.new<A: nabz.Agent>(move agent: A, cfg: nabz.LineConfig = nabz.LineConfig {}) -> nabz.Line<A> {
+    nabz.Line<A> { agent: move agent, cfg, ear: nabz.Ear.new(cfg.ear), part: [], playing: [] }
+}
+
+/// The agent on this call, for looking at its state.
+pub fn nabz.Line.agent<A: nabz.Agent>(l: nabz.Line<A>) -> view A { l.agent }
+
+/// Milliseconds since the call began.
+pub fn nabz.Line.now_ms<A: nabz.Agent>(l: nabz.Line<A>) -> u64 { l.now }
+
+/// Whether the call has ended.
+pub fn nabz.Line.is_over<A: nabz.Agent>(l: nabz.Line<A>) -> bool { l.over }
+
+/// Whether audio is being played to the caller.
+pub fn nabz.Line.is_talking<A: nabz.Agent>(l: nabz.Line<A>) -> bool { l.playing.len() > 0 }
+
+/// The mark sent after a clip.
+pub fn nabz.mark_name(clip: u64) -> str { "nabz-$clip" }
+
+priv fn clip_of(mark: str) -> u64 {
+    if mark.len <= 5 || mark[0..5] != "nabz-" { return 0 }
+    std.num.parse_u64(mark[5..mark.len]) ?? 0
+}
+
+/// Takes one message from the phone and adds what to do about it to `out`.
+pub fn nabz.Line.take<A: nabz.Agent>(mut l: nabz.Line<A>, move message: nabz.Incoming, mut out: Vec<nabz.Command>) {
+    if l.over { return }
+    match move message {
+        .Start { call, params, .. } => {
+            if l.started { return }
+            l.started = true
+            tell(mut l, .Answered { call, params }, mut out)
+        }
+        .Audio { at_ms, ulaw } => if l.started { audio(mut l, at_ms, ulaw, mut out) }
+        .Key { digit } => {
+            if !l.started { return }
+            calm(mut l)
+            tell(mut l, .Key { digit }, mut out)
+        }
+        .Mark { name } => marked(mut l, clip_of(name), mut out)
+        .Stop => nabz.Line.end(mut l, mut out)
+        .Connected | .Ignored => {}
+    }
+}
+
+/// The caller is gone. Anything half said is delivered first.
+pub fn nabz.Line.end<A: nabz.Agent>(mut l: nabz.Line<A>, mut out: Vec<nabz.Command>) {
+    if l.over { return }
+    // First, so that nothing the agent does with its last sentence can end the call again.
+    l.over = true
+    if l.started {
+        let last = l.ear.flush()
+        if move last is .Ended { audio, spoken_ms } { tell(mut l, .Heard { audio, ms: spoken_ms }, mut out) }
+    }
+    l.playing.clear()
+    if l.started {
+        // Whatever the agent asks for now has nobody to hear it.
+        let reply = nabz.Reply { ops: [], next: l.next_clip }
+        nabz.Agent.on<A>(mut l.agent, .Ended, mut reply)
+    }
+}
+
+priv fn calm<A: nabz.Agent>(mut l: nabz.Line<A>) {
+    l.calm_since = l.now
+    l.quiets = 0
+}
+
+priv fn tell<A: nabz.Agent>(mut l: nabz.Line<A>, move event: nabz.Event, mut out: Vec<nabz.Command>) {
+    let reply = nabz.Reply { ops: [], next: l.next_clip }
+    nabz.Agent.on<A>(mut l.agent, move event, mut reply)
+    apply(mut l, move reply, mut out)
+}
+
+priv fn apply<A: nabz.Agent>(mut l: nabz.Line<A>, move reply: nabz.Reply, mut out: Vec<nabz.Command>) {
+    let nabz.Reply { ops, next } = move reply
+    l.next_clip = next
+    for op in move ops {
+        if l.leaving || l.over { continue }
+        match move op {
+            .Play { clip, ulaw } => {
+                let ms = ulaw.len() * 1000 / RATE
+                let busy = if l.playing.len() > 0 { let p = l.playing[l.playing.len() - 1]; p.from + p.ms } else { 0 }
+                l.playing.push(Playing { clip, from: if busy > l.now { busy } else { l.now }, ms })
+                out.push(.Play { clip, ulaw })
+            }
+            .Stop => if l.playing.len() > 0 {
+                l.playing.clear()
+                calm(mut l)
+                out.push(.Clear)
+            }
+            .Keys { digits } => out.push(.Keys { digits })
+            .HangUp => {
+                l.leaving = true
+                // If the last mark never comes back, leave anyway.
+                let busy = if l.playing.len() > 0 { let p = l.playing[l.playing.len() - 1]; p.from + p.ms } else { l.now }
+                l.leave_by = busy + 5000
+            }
+        }
+    }
+    leave_if_done(mut l, mut out)
+}
+
+priv fn leave_if_done<A: nabz.Agent>(mut l: nabz.Line<A>, mut out: Vec<nabz.Command>) {
+    if !l.leaving || l.over || (l.playing.len() > 0 && l.now < l.leave_by) { return }
+    out.push(.HangUp)
+    nabz.Line.end(mut l, mut out)
+}
+
+priv fn marked<A: nabz.Agent>(mut l: nabz.Line<A>, clip: u64, mut out: Vec<nabz.Command>) {
+    // Clips play in order, so this mark also settles any earlier one. A mark for a clip that was
+    // cleared is not in the list any more, and is ignored.
+    if !l.playing.any({ p => p.clip == clip }) { return }
+    while l.playing.len() > 0 && l.playing[0].clip <= clip {
+        let done = l.playing[0].clip
+        let _ = try l.playing.remove(0)
+        if l.playing.len() > 0 && l.playing[0].from > l.now { l.playing[0].from = l.now }
+        calm(mut l)
+        tell(mut l, .Played { clip: done }, mut out)
+        if l.over { return }
+    }
+    leave_if_done(mut l, mut out)
+}
+
+priv fn audio<A: nabz.Agent>(mut l: nabz.Line<A>, at_ms: u64, ulaw: [u8], mut out: Vec<nabz.Command>) {
+    let have = l.now + l.part.len() * 1000 / RATE
+    let long = ulaw.len() * 1000 / RATE
+    // Sent twice, or so late that its place is already taken.
+    if at_ms + long <= have { return }
+    if at_ms > have + FRAME_MS {
+        let hole = at_ms - have
+        l.part.clear()
+        if hole > MAX_HOLE_MS { l.now += hole - MAX_HOLE_MS }
+        for _ in 0..(if hole > MAX_HOLE_MS { MAX_HOLE_MS } else { hole }) / FRAME_MS {
+            let sound = l.ear.lost()
+            frame(mut l, move sound, mut out)
+            if l.over { return }
+        }
+    }
+    for b in ulaw {
+        l.part.push(nabz.ulaw_decode(b))
+        if l.part.len() == FRAME {
+            let sound = l.ear.hear(l.part)
+            l.part.clear()
+            frame(mut l, move sound, mut out)
+            if l.over { return }
+        }
+    }
+}
+
+priv fn frame<A: nabz.Agent>(mut l: nabz.Line<A>, move sound: nabz.Sound, mut out: Vec<nabz.Command>) {
+    l.now += FRAME_MS
+    match move sound {
+        .Nothing => {}
+        .Started => tell(mut l, .SpeechStarted, mut out)
+        .Ended { audio, spoken_ms } => {
+            calm(mut l)
+            tell(mut l, .Heard { audio, ms: spoken_ms }, mut out)
+        }
+    }
+    if l.over { return }
+    if l.cfg.can_interrupt && !l.leaving && l.playing.len() > 0 && l.ear.speaking_ms() >= l.cfg.interrupt_ms {
+        let p = l.playing[0]
+        let played = if l.now > p.from { l.now - p.from } else { 0 }
+        let dropped = l.playing.len() - 1
+        l.playing.clear()
+        out.push(.Clear)
+        tell(mut l, .Interrupted { clip: p.clip, heard_ms: if played < p.ms { played } else { p.ms }, dropped }, mut out)
+        if l.over { return }
+    }
+    if l.ear.is_speaking() || l.playing.len() > 0 {
+        calm(mut l)
+    } else if l.cfg.quiet_ms > 0 && l.now >= l.calm_since + l.cfg.quiet_ms * (l.quiets + 1) {
+        l.quiets += 1
+        let times = l.quiets
+        tell(mut l, .Quiet { times }, mut out)
+        if l.over { return }
+    }
+    let reply = nabz.Reply { ops: [], next: l.next_clip }
+    nabz.Agent.tick<A>(mut l.agent, l.now, mut reply)
+    apply(mut l, move reply, mut out)
+}

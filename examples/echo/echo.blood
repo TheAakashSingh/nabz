@@ -1,0 +1,39 @@
+namespace echo
+
+/// Says beep, then repeats every sentence the caller speaks. Press # to hang up.
+@derive(Copy)
+struct Echo { sentences: u64 = 0 }
+
+impl nabz.Agent for Echo {
+    fn on(mut a: Self, move event: nabz.Event, mut reply: nabz.Reply) {
+        match move event {
+            .Answered { .. } | .Quiet { .. } => { let _ = reply.play(nabz.tone(660, 200, 2500)) }
+            .Heard { audio, .. } => {
+                a.sentences += 1
+                let _ = reply.play(audio)
+            }
+            .Key { digit } => if digit == "#" {
+                let _ = reply.play(nabz.tone(330, 400, 2500))
+                reply.hang_up()
+            }
+            .SpeechStarted | .Interrupted { .. } | .Played { .. } | .Ended => {}
+        }
+    }
+}
+
+/// `blood run -- https://your-tunnel.example` with TWILIO_AUTH_TOKEN set, or no arguments to try
+/// it on your own machine.
+pub fn main() needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, nabz.BadConfig } {
+    let args = std.os.args()
+    let public_url = if args.len() > 0 { args[0].clone() } else { "" }
+    let auth_token = std.sys.Env.var("TWILIO_AUTH_TOKEN") ?? ""
+    let mode = if auth_token == "" { "NOT checking signatures: for your own machine only" } else { "only answering Twilio" }
+    std.sys.Stdio.write_out("echo is listening on 127.0.0.1:3000, $mode\n")?
+    nabz.serve<Echo>(nabz.ServeConfig { public_url, auth_token }) { => Echo {} }?
+}
+
+test "the echo answers" {
+    let r = nabz.simulate<Echo>(Echo {}, [.Listen, .Talk { ms: 2000 }, .Wait { ms: 800 }, .Listen, .Press { digit: "#" }])
+    assert r.agent.sentences == 1
+    assert r.log[r.log.len() - 1].what is .AgentHangsUp
+}

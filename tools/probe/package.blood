@@ -1,0 +1,6 @@
+/// Prints what the library computes, so `scripts/verify.py` can compare it with other people's code.
+Package {
+    name: "probe"
+    entry: "probe.main"
+    deps: [Dep { name: "nabz", caps: [.Clock, .Net] }]
+}

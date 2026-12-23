@@ -1,0 +1,176 @@
+namespace nabz
+
+/// How the ear decides that somebody is speaking.
+@derive(Copy, std.Eq, std.Show)
+pub struct nabz.EarConfig {
+    /// Silence that ends an utterance. Shorter answers faster but cuts off slow speakers.
+    pub end_ms: u64 = 600
+    /// Sound quieter than this RMS level is never speech (16-bit scale, 0 to 32767).
+    pub min_level: u64 = 100
+    /// How many times more power than the background a frame needs. 8 is 9 dB.
+    pub margin: u64 = 8
+    /// An utterance is handed over at this length even if the caller is still talking.
+    pub max_ms: u64 = 30_000
+}
+
+/// What the ear noticed in the frame it was just given.
+pub enum nabz.Sound {
+    Nothing,
+    /// Somebody started speaking, about 80 ms ago.
+    Started,
+    /// They stopped. `audio` starts 200 ms before the first word.
+    Ended { audio: Vec<i16>, spoken_ms: u64 },
+}
+
+priv const ONSET_WINDOW: u32 = 0x3f
+priv const ONSET_NEEDS: u32 = 4
+priv const PREROLL: u64 = 10 * FRAME
+priv const TAIL_MS: u64 = 200
+priv const FLOOR_SPAN: u64 = 25
+priv const HOLD_LOST_MS: u64 = 200
+priv const HUGE: f64 = 1.0e18
+
+/// A speech detector for phone audio that needs no model and no allocation per decision.
+///
+/// It compares each frame's power with the quietest power of the last two seconds. Speech has
+/// gaps, so its floor stays low; a fan or line hum has none, so within two seconds it becomes the
+/// floor and stops counting.
+pub struct nabz.Ear {
+    priv cfg: nabz.EarConfig,
+    priv speaking: bool = false,
+    priv recent: u32 = 0,
+    priv hp_x: f64 = 0.0,
+    priv hp_y: f64 = 0.0,
+    priv smooth: f64 = -1.0,
+    priv lows: [f64; 4] = [HUGE, HUGE, HUGE, HUGE],
+    priv low: f64 = HUGE,
+    priv low_n: u64 = 0,
+    priv seen: u64 = 0,
+    priv clip: Vec<i16>,
+    priv spoken_from: u64 = 0,
+    priv last_voice: u64 = 0,
+    priv lost_ms: u64 = 0,
+}
+
+pub fn nabz.Ear.new(cfg: nabz.EarConfig) -> nabz.Ear {
+    nabz.Ear { cfg, clip: [] }
+}
+
+/// Whether somebody is speaking right now.
+pub fn nabz.Ear.is_speaking(e: nabz.Ear) -> bool { e.speaking }
+
+/// How long the current utterance has lasted, or 0.
+pub fn nabz.Ear.speaking_ms(e: nabz.Ear) -> u64 {
+    if e.speaking && e.last_voice >= e.spoken_from { (e.last_voice - e.spoken_from + 1) * FRAME_MS } else { 0 }
+}
+
+/// Frame power after a 65 Hz high-pass filter, which removes mains hum and DC offset.
+priv fn power(mut e: nabz.Ear, pcm: [i16]) -> f64 {
+    let sum = 0.0
+    let x1 = e.hp_x
+    let y1 = e.hp_y
+    for s in pcm {
+        let x = s.to_f64()
+        let y = x - x1 + 0.95 * y1
+        sum += y * y
+        x1 = x
+        y1 = y
+    }
+    e.hp_x = x1
+    e.hp_y = y1
+    if pcm.len() == 0 { 0.0 } else { sum / pcm.len().to_f64() }
+}
+
+priv fn floor_of(e: nabz.Ear) -> f64 {
+    let f = e.low
+    for v in e.lows { if v < f { f = v } }
+    f
+}
+
+priv fn learn_floor(mut e: nabz.Ear, p: f64) {
+    e.smooth = if e.smooth < 0.0 { p } else { e.smooth + (p - e.smooth) * 0.3 }
+    if e.smooth < e.low { e.low = e.smooth }
+    e.low_n += 1
+    if e.low_n == FLOOR_SPAN {
+        e.lows[3] = e.lows[2]
+        e.lows[2] = e.lows[1]
+        e.lows[1] = e.lows[0]
+        e.lows[0] = e.low
+        e.low = HUGE
+        e.low_n = 0
+    }
+}
+
+/// Gives the ear one frame (normally 160 samples) and reports what changed.
+pub fn nabz.Ear.hear(mut e: nabz.Ear, pcm: [i16]) -> nabz.Sound {
+    let p = power(mut e, pcm)
+    learn_floor(mut e, p)
+    e.lost_ms = 0
+    let min = (e.cfg.min_level * e.cfg.min_level).to_f64()
+    let over = floor_of(e) * e.cfg.margin.to_f64()
+    let need = if over > min { over } else { min }
+    // Once somebody is speaking, quieter syllables still count.
+    let voiced = p > (if e.speaking { need * 0.5 } else { need })
+    step(mut e, pcm, voiced)
+}
+
+/// Tells the ear that one frame never arrived. A short gap does not end an utterance.
+pub fn nabz.Ear.lost(mut e: nabz.Ear) -> nabz.Sound {
+    e.lost_ms += FRAME_MS
+    let blank: [i16; 160] = [0; 160]
+    let hold = e.speaking && e.lost_ms <= HOLD_LOST_MS
+    if hold { e.last_voice += 1 }
+    step(mut e, blank, false)
+}
+
+priv fn step(mut e: nabz.Ear, pcm: [i16], voiced: bool) -> nabz.Sound {
+    e.seen += 1
+    e.recent = ((e.recent << 1) | (if voiced { 1 } else { 0 })) & ONSET_WINDOW
+    for s in pcm { e.clip.push(s) }
+    if !e.speaking {
+        if e.recent.popcount() < ONSET_NEEDS {
+            let extra = e.clip.len()
+            // Keep the pre-roll, trimming in batches so a quiet line stays cheap.
+            if extra > 5 * PREROLL { keep_last(mut e.clip, PREROLL) }
+            return .Nothing
+        }
+        keep_last(mut e.clip, PREROLL + 6 * FRAME)
+        e.speaking = true
+        // The onset began at the oldest voiced frame in the window.
+        let back: u64 = 5
+        while back > 0 && (e.recent >> back.to_u32()) & 1 == 0 { back -= 1 }
+        e.spoken_from = if e.seen > back { e.seen - back } else { 1 }
+        e.last_voice = e.seen
+        return .Started
+    }
+    if voiced { e.last_voice = e.seen }
+    let quiet = if e.seen > e.last_voice { (e.seen - e.last_voice) * FRAME_MS } else { 0 }
+    let total = (e.seen - e.spoken_from) * FRAME_MS
+    if quiet >= e.cfg.end_ms || total >= e.cfg.max_ms { finish(mut e) } else { .Nothing }
+}
+
+/// Ends the current utterance now, for example because the caller hung up mid-sentence.
+pub fn nabz.Ear.flush(mut e: nabz.Ear) -> nabz.Sound {
+    if e.speaking { finish(mut e) } else { .Nothing }
+}
+
+priv fn finish(mut e: nabz.Ear) -> nabz.Sound {
+    let spoken_ms = nabz.Ear.speaking_ms(e)
+    let quiet = if e.seen > e.last_voice { (e.seen - e.last_voice) * FRAME_MS } else { 0 }
+    if quiet > TAIL_MS {
+        let cut = (quiet - TAIL_MS) / FRAME_MS * FRAME
+        if e.clip.len() > cut { e.clip.truncate(e.clip.len() - cut) }
+    }
+    let audio = std.mem.replace(mut e.clip, [])
+    e.speaking = false
+    e.recent = 0
+    .Ended { audio: move audio, spoken_ms }
+}
+
+priv fn keep_last(mut v: Vec<i16>, n: u64) {
+    let len = v.len()
+    if len <= n { return }
+    let from = len - n
+    for i in 0..n { v[i] = v[from + i] }
+    v.truncate(n)
+}

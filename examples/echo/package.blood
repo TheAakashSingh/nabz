@@ -1,0 +1,5 @@
+Package {
+    name: "echo"
+    entry: "echo.main"
+    deps: [Dep { name: "nabz", caps: [.Clock, .Net] }]
+}

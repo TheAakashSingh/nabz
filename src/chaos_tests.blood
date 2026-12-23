@@ -1,0 +1,73 @@
+namespace nabz
+
+/// Does something random at every event, and keeps count of what must always hold.
+priv struct Chaos {
+    rng: u64,
+    asked: u64 = 0,
+    settled: Vec<u64>,
+    ended: u64 = 0,
+    after_end: u64 = 0,
+    out_of_order: u64 = 0,
+    last_ms: u64 = 0,
+    may_leave: bool,
+}
+
+priv fn settle(mut a: Chaos, clip: u64) {
+    if a.settled.len() > 0 && a.settled[a.settled.len() - 1] >= clip { a.out_of_order += 1 }
+    a.settled.push(clip)
+}
+
+impl nabz.Agent for Chaos {
+    fn on(mut a: Self, move event: nabz.Event, mut reply: nabz.Reply) {
+        if a.ended > 0 { a.after_end += 1 }
+        match move event {
+            .Played { clip } | .Interrupted { clip, .. } => settle(mut a, clip)
+            .Ended => { a.ended += 1 }
+            _ => {}
+        }
+        let dice = roll(mut a.rng) % 12
+        if dice < 5 {
+            for _ in 0..1 + dice % 3 {
+                a.asked = reply.play(nabz.tone(300, roll(mut a.rng) % 3000, 2000))
+            }
+        } else if dice == 5 {
+            reply.stop()
+        } else if dice == 6 {
+            reply.press("1w#x")
+        } else if dice == 7 && a.may_leave && roll(mut a.rng) % 4 == 0 {
+            reply.hang_up()
+        }
+    }
+    fn tick(mut a: Self, now_ms: u64, mut _reply: nabz.Reply) {
+        if now_ms <= a.last_ms { a.out_of_order += 1 }
+        a.last_ms = now_ms
+    }
+}
+
+test "random agents on random calls keep every promise" (seed: u64) {
+    let rng = seed * 7919 + 1
+    let script: Vec<nabz.Step> = []
+    for _ in 0..roll(mut rng) % 25 {
+        let ms = roll(mut rng) % 4000
+        script.push(match roll(mut rng) % 5 {
+            0 => .Talk { ms }
+            1 => .Wait { ms }
+            2 => .Listen
+            3 => .TalkOver { after_ms: ms / 2, ms }
+            _ => .Press { digit: "7" }
+        })
+    }
+    let net = nabz.Network {
+        noise: roll(mut rng) % 200, loss: roll(mut rng) % 60, burst: roll(mut rng) % 150, repeats: roll(mut rng) % 60,
+        delay_ms: roll(mut rng) % 400, seed,
+    }
+    let r = nabz.simulate<Chaos>(Chaos { rng: rng + 3, settled: [], may_leave: seed % 2 == 0 }, script, net)
+    assert r.agent.ended == 1
+    assert r.agent.after_end == 0
+    // No clip is reported twice, and none before an earlier one.
+    assert r.agent.out_of_order == 0
+    assert r.agent.settled.len() <= r.agent.asked
+    // The same seed is always the same call.
+    let again = nabz.simulate<Chaos>(Chaos { rng: rng + 3, settled: [], may_leave: seed % 2 == 0 }, script, net)
+    assert again.log == r.log
+}

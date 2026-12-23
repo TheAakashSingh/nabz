@@ -1,0 +1,32 @@
+namespace nabz
+
+/// The signature Twilio puts in `X-Twilio-Signature`: HMAC-SHA1 of the exact public URL followed by
+/// the sorted form fields, keyed with the account's auth token.
+pub fn nabz.sign(auth_token: str, url: str, fields: Vec<nabz.Param> = []) -> str {
+    let sorted = fields.clone()
+    // A handful of short fields: insertion sort by name, then value.
+    for i in 1..sorted.len() {
+        let j = i
+        while j > 0 && (sorted[j].name < sorted[j - 1].name || (sorted[j].name == sorted[j - 1].name && sorted[j].value < sorted[j - 1].value)) {
+            sorted.swap(j, j - 1)
+            j -= 1
+        }
+    }
+    let text = url.clone()
+    for i in 0..sorted.len() {
+        // Twilio counts a field that is sent twice with the same value once.
+        let twice = i > 0 && sorted[i] == sorted[i - 1]
+        if !twice {
+            let again = i > 0 && sorted[i].name == sorted[i - 1].name
+            if !again { text.push(sorted[i].name) }
+            text.push(sorted[i].value)
+        }
+    }
+    let mac = std.crypto.hmac_sha1(auth_token, text)
+    std.enc.base64_str(mac, std.enc.Base64.Standard)
+}
+
+/// Whether `signature` really came from Twilio. Takes the same time however wrong it is.
+pub fn nabz.is_signed(auth_token: str, url: str, fields: Vec<nabz.Param>, signature: str) -> bool {
+    auth_token != "" && std.crypto.ct_eq(nabz.sign(auth_token, url, fields), signature)
+}

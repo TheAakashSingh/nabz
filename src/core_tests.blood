@@ -1,0 +1,83 @@
+namespace nabz
+
+test "every mu-law byte survives a round trip" {
+    for i in 0..256 {
+        let b = i.to_u8()
+        // 0x7f is "negative zero"; it decodes to 0, which encodes as 0xff.
+        let want: u8 = if b == 0x7f { 0xff } else { b }
+        assert nabz.ulaw_encode(nabz.ulaw_decode(b)) == want
+    }
+}
+
+test "mu-law keeps the sign and stays close" (_seed: u64, mut t: std.Tape) {
+    let s = t.pick(65_536).to_i32() - 32_768
+    let back = nabz.ulaw_decode(nabz.ulaw_encode(s.to_i16())).to_i32()
+    let size = if s < 0 { -s } else { s }
+    let off = if back > s { back - s } else { s - back }
+    assert off <= size / 16 + 8 || size > 32_124
+}
+
+test "messages from Twilio" {
+    let start = "{\"event\":\"start\",\"sequenceNumber\":\"1\",\"start\":{\"accountSid\":\"AC1\",\"streamSid\":\"MZ1\",\"callSid\":\"CA1\",\"tracks\":[\"inbound\"],\"mediaFormat\":{\"encoding\":\"audio/x-mulaw\",\"sampleRate\":8000,\"channels\":1},\"customParameters\":{\"lang\":\"hi\"}},\"streamSid\":\"MZ1\"}"
+    assert nabz.read_message(start)? == nabz.Incoming.Start { stream: "MZ1", call: "CA1", params: [nabz.Param { name: "lang", value: "hi" }] }
+    let media = "{\"event\":\"media\",\"media\":{\"track\":\"inbound\",\"chunk\":\"2\",\"timestamp\":\"40\",\"payload\":\"//8A\"}}"
+    assert nabz.read_message(media)? == nabz.Incoming.Audio { at_ms: 40, ulaw: [0xff, 0xff, 0x00] }
+    assert nabz.read_message("{\"event\":\"dtmf\",\"dtmf\":{\"track\":\"inbound\",\"digit\":\"5\"}}")? == nabz.Incoming.Key { digit: "5" }
+    assert nabz.read_message("{\"event\":\"mark\",\"mark\":{\"name\":\"n7\"}}")? == nabz.Incoming.Mark { name: "n7" }
+    assert nabz.read_message("{\"event\":\"stop\"}")? is .Stop
+    assert nabz.read_message("{\"event\":\"something-new\"}")? is .Ignored
+}
+
+priv fn refused(text: str) -> str {
+    try { let _ = nabz.read_message(text)?; "" } catch { nabz.BadMessage { why } => why }
+}
+
+test "bad messages are refused, not trusted" {
+    assert refused("") != ""
+    assert refused("{\"event\":\"media\",\"media\":{\"timestamp\":\"x\",\"payload\":\"\"}}") == "media.timestamp is not a number"
+    assert refused("{\"event\":\"media\",\"media\":{\"timestamp\":\"1\",\"payload\":\"%%%\"}}") == "media.payload is not base64"
+    assert refused("{\"event\":\"start\",\"start\":{\"streamSid\":\"a\\\"b\"}}") != ""
+    assert refused("{\"event\":\"start\",\"start\":{\"streamSid\":\"MZ1\",\"mediaFormat\":{\"encoding\":\"audio/opus\"}}}") == "only 8 kHz audio/x-mulaw is supported"
+}
+
+test "any bytes at all give an answer, never a trap" (_seed: u64, mut t: std.Tape) {
+    let junk = t.bytes(200)
+    // Random bytes are never a message with an effect.
+    let got = nabz.read_message(junk) catch { nabz.BadMessage { .. } => .Ignored }
+    assert got is .Ignored
+    // And damage one byte of a good message.
+    let good = std.bytes.of_str("{\"event\":\"media\",\"media\":{\"timestamp\":\"40\",\"payload\":\"//8A\"}}").view_of().to_vec()
+    good[t.pick(good.len())] = t.pick(256).to_u8()
+    let _ = try nabz.read_message(good)
+}
+
+test "messages to Twilio" {
+    assert nabz.write_audio("MZ1", [0xff, 0xff, 0x00]) == "{\"event\":\"media\",\"streamSid\":\"MZ1\",\"media\":{\"payload\":\"//8A\"}}"
+    assert nabz.write_clear("MZ1") == "{\"event\":\"clear\",\"streamSid\":\"MZ1\"}"
+    assert nabz.twiml("wss://x.dev/media", [nabz.Param { name: "naam", value: "राम & \"co\"" }]) == "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Response><Connect><Stream url=\"wss://x.dev/media\"><Parameter name=\"naam\" value=\"राम &amp; &quot;co&quot;\"/></Stream></Connect></Response>"
+}
+
+test "signatures match Twilio's own library" {
+    let fields: Vec<nabz.Param> = [nabz.Param { name: "To", value: "+18005551212" }, nabz.Param { name: "From", value: "+14158675310" }, nabz.Param { name: "Digits", value: "1234" }, nabz.Param { name: "Caller", value: "+14158675310" }, nabz.Param { name: "CallSid", value: "CA1234567890ABCDE" }]
+    let url = "https://mycompany.com/myapp.php?foo=1&bar=2"
+    assert nabz.sign("12345", url, fields) == "GvWf1cFY/Q7PnoempGyD5oXAezc="
+    assert nabz.is_signed("12345", url, fields, "GvWf1cFY/Q7PnoempGyD5oXAezc=")
+    assert !nabz.is_signed("12346", url, fields, "GvWf1cFY/Q7PnoempGyD5oXAezc=")
+    // No token means nothing can be trusted, not that everything can.
+    assert !nabz.is_signed("", url, fields, nabz.sign("", url, fields))
+}
+
+test "a WebSocket frame survives being cut anywhere" {
+    // RFC 6455 section 5.7: a masked "Hello".
+    let wire: Vec<u8> = [0x81, 0x85, 0x37, 0xfa, 0x21, 0x3d, 0x7f, 0x9f, 0x4d, 0x51, 0x58]
+    for n in 0..wire.len() { assert read_frame(wire.view_of()[0..n]) is .More }
+    assert read_frame(wire) == Frame.Got { fin: true, op: 1, payload: [72, 101, 108, 108, 111], used: 11 }
+}
+
+test "the server refuses a configuration it cannot keep safe" {
+    let open = try host_of(nabz.ServeConfig { auth_token: "t" })
+    assert open is .Err(_)
+    let plain = try host_of(nabz.ServeConfig { public_url: "http://x.dev" })
+    assert plain is .Err(_)
+    assert host_of(nabz.ServeConfig { public_url: "https://x.dev", auth_token: "t" })? == "x.dev"
+}

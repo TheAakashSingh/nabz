@@ -1,0 +1,149 @@
+namespace nabz
+
+/// One name and value set on `<Parameter>` in the TwiML that started the stream.
+@derive(std.Eq, std.Show)
+pub struct nabz.Param {
+    pub name: str,
+    pub value: str,
+}
+
+/// A message on the Media Streams WebSocket, read into something you can match on.
+@derive(std.Eq, std.Show)
+pub enum nabz.Incoming {
+    Connected,
+    Start { stream: str, call: str, params: Vec<nabz.Param> },
+    /// Mu-law audio from the caller. `at_ms` counts from the start of the stream.
+    Audio { at_ms: u64, ulaw: Vec<u8> },
+    Key { digit: str },
+    /// Everything up to the mark with this name has been played, or thrown away by a clear.
+    Mark { name: str },
+    Stop,
+    /// Valid but not for us: a new kind of event, or the outbound track.
+    Ignored,
+}
+
+/// Why a message was refused.
+@derive(std.Eq, std.Show)
+pub struct nabz.BadMessage {
+    pub why: str,
+}
+
+/// Longest audio payload accepted in one message: one second.
+priv const MAX_CHUNK: u64 = RATE
+
+priv fn is_id(s: str) -> bool {
+    if s.len == 0 || s.len > 64 { return false }
+    for i in 0..s.len {
+        let b = s.byte(i)
+        let ok = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45 || b == 95
+        if !ok { return false }
+    }
+    true
+}
+
+/// Reads one Media Streams message.
+pub fn nabz.read_message(text: [u8]) -> nabz.Incoming fails { nabz.BadMessage } {
+    read(text) catch {
+        std.json.Bad { .. } => fail nabz.BadMessage { why: "not a Media Streams message" }
+        _ => ?
+    }
+}
+
+priv fn read(text: [u8]) -> nabz.Incoming fails { nabz.BadMessage, std.json.Bad } {
+    let c = std.json.Cursor.new(text)
+    match c.field("event")?.as_str()? {
+        "media" => {
+            let m = c.field("media")?
+            if m.str_or("track", "inbound")? != "inbound" { return .Ignored }
+            let at_ms = std.num.parse_u64(m.str_or("timestamp", "0")?) catch {
+                _ => fail nabz.BadMessage { why: "media.timestamp is not a number" }
+            }
+            let raw = m.field("payload")?.as_str()?
+            let ulaw = std.enc.base64_decode_vec(raw, std.enc.Base64.Standard) catch {
+                std.Malformed { .. } => fail nabz.BadMessage { why: "media.payload is not base64" }
+            }
+            if ulaw.len() > MAX_CHUNK { fail nabz.BadMessage { why: "media.payload is longer than one second" } }
+            .Audio { at_ms, ulaw: move ulaw }
+        }
+        "mark" => .Mark { name: c.field("mark")?.field("name")?.as_str()? }
+        "dtmf" => .Key { digit: c.field("dtmf")?.field("digit")?.as_str()? }
+        "connected" => .Connected
+        "start" => {
+            let s = c.field("start")?
+            let stream = s.field("streamSid")?.as_str()?
+            let call = s.str_or("callSid", "")?
+            if !is_id(stream) || (call != "" && !is_id(call)) { fail nabz.BadMessage { why: "streamSid or callSid has unexpected characters" } }
+            if s.opt_field("mediaFormat")? is .Some(f) {
+                if f.str_or("encoding", "audio/x-mulaw")? != "audio/x-mulaw" || f.u64_or("sampleRate", RATE)? != RATE {
+                    fail nabz.BadMessage { why: "only 8 kHz audio/x-mulaw is supported" }
+                }
+            }
+            let params: Vec<nabz.Param> = []
+            if s.opt_field("customParameters")? is .Some(found) {
+                let fields = found
+                while fields.next_field()? is .Some(f) {
+                    params.push(nabz.Param { name: f.key_str()?, value: f.value.as_str()? })
+                }
+            }
+            .Start { stream, call, params: move params }
+        }
+        "stop" => .Stop
+        _ => .Ignored
+    }
+}
+
+/// The message that plays `ulaw` to the caller.
+pub fn nabz.write_audio(stream: str, ulaw: [u8]) -> str {
+    let out = "{\"event\":\"media\",\"streamSid\":\"$stream\",\"media\":{\"payload\":\""
+    std.enc.push_base64(mut out, ulaw, ulaw.len(), std.enc.Base64.Standard)
+    out.push("\"}}")
+    out
+}
+
+/// The message that asks to be told when everything sent so far has been played.
+pub fn nabz.write_mark(stream: str, name: str) -> str {
+    "{\"event\":\"mark\",\"streamSid\":\"$stream\",\"mark\":{\"name\":\"$name\"}}"
+}
+
+/// The message that throws away audio the caller has not heard yet.
+pub fn nabz.write_clear(stream: str) -> str {
+    "{\"event\":\"clear\",\"streamSid\":\"$stream\"}"
+}
+
+/// The message that presses keys towards the caller.
+pub fn nabz.write_keys(stream: str, digits: str) -> str {
+    "{\"event\":\"dtmf\",\"streamSid\":\"$stream\",\"dtmf\":{\"digits\":\"$digits\"}}"
+}
+
+priv fn push_xml(mut out: str, s: str) {
+    let from: u64 = 0
+    for i in 0..s.len {
+        let swap = match s.byte(i) {
+            38 => "&amp;"
+            60 => "&lt;"
+            62 => "&gt;"
+            34 => "&quot;"
+            _ => continue
+        }
+        out.push(s[from..i])
+        out.push(swap)
+        from = i + 1
+    }
+    out.push(s[from..s.len])
+}
+
+/// The TwiML that connects an incoming call to the WebSocket at `url`.
+pub fn nabz.twiml(url: str, params: Vec<nabz.Param> = []) -> str {
+    let out = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Response><Connect><Stream url=\""
+    push_xml(mut out, url)
+    out.push("\">")
+    for p in params {
+        out.push("<Parameter name=\"")
+        push_xml(mut out, p.name)
+        out.push("\" value=\"")
+        push_xml(mut out, p.value)
+        out.push("\"/>")
+    }
+    out.push("</Stream></Connect></Response>")
+    out
+}

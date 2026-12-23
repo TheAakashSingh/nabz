@@ -1,0 +1,92 @@
+namespace nabz
+
+/// Repeats whatever it hears, and writes down everything that happens.
+priv struct Parrot { heard: Vec<u64>, played: Vec<u64>, cut: Vec<u64>, keys: str, quiets: u64, ended: u64, hello_ms: u64 }
+
+priv fn parrot(hello_ms: u64) -> Parrot { Parrot { heard: [], played: [], cut: [], keys: "", quiets: 0, ended: 0, hello_ms } }
+
+impl nabz.Agent for Parrot {
+    fn on(mut a: Self, move event: nabz.Event, mut reply: nabz.Reply) {
+        match move event {
+            .Answered { .. } => if a.hello_ms > 0 { let _ = reply.play(nabz.tone(440, a.hello_ms, 3000)) }
+            .SpeechStarted => {}
+            .Heard { audio, ms } => { a.heard.push(ms); let _ = reply.play(audio) }
+            .Interrupted { heard_ms, .. } => a.cut.push(heard_ms)
+            .Played { clip } => a.played.push(clip)
+            .Key { digit } => {
+                a.keys.push(digit)
+                if digit == "#" { let _ = reply.play(nabz.tone(300, 400, 3000)); reply.hang_up() }
+            }
+            .Quiet { times } => a.quiets = times
+            .Ended => a.ended += 1
+        }
+    }
+}
+
+test "a greeting, a sentence, an echo" {
+    let r = nabz.simulate<Parrot>(parrot(1000), [.Listen, .Wait { ms: 500 }, .Talk { ms: 1500 }, .Wait { ms: 800 }, .Listen])
+    for l in r.lines() { dbg(l.clone()) }
+    assert r.agent.heard.len() == 1
+    let ms = r.agent.heard[0]
+    assert ms >= 1300 && ms <= 1600
+    assert r.agent.played == [1, 2]
+    assert r.interruptions() == 0
+    assert r.slowest_reply_ms() <= 700
+    assert r.agent.ended == 1
+}
+
+test "talking over the agent stops it" {
+    let r = nabz.simulate<Parrot>(parrot(6000), [.TalkOver { after_ms: 2000, ms: 1200 }, .Wait { ms: 1000 }])
+    for l in r.lines() { dbg(l.clone()) }
+    assert r.interruptions() == 1
+    assert r.agent.cut.len() == 1 && r.agent.cut[0] >= 2200 && r.agent.cut[0] <= 2600
+    assert r.both_ms <= 500
+    // The clip that was cut off is never also reported as played.
+    assert !r.agent.played.any { c => c == 1 }
+}
+
+test "a short hmm does not stop the agent" {
+    let r = nabz.simulate<Parrot>(parrot(5000), [.TalkOver { after_ms: 2000, ms: 160 }, .Listen])
+    assert r.interruptions() == 0
+}
+
+test "goodbye is heard in full, then the agent hangs up" {
+    let r = nabz.simulate<Parrot>(parrot(0), [.Press { digit: "4" }, .Press { digit: "#" }, .TalkOver { after_ms: 40, ms: 3000 }])
+    assert r.agent.keys == "4#"
+    let last = r.log[r.log.len() - 1]
+    assert last.what is .AgentHangsUp
+    assert r.interruptions() == 0
+    assert r.agent.ended == 1
+}
+
+test "a silent caller is noticed" {
+    let r = nabz.simulate<Parrot>(parrot(0), [.Wait { ms: 25_000 }])
+    assert r.agent.quiets == 3
+    assert r.agent.heard.len() == 0
+}
+
+test "a noisy line is not speech" {
+    let r = nabz.simulate<Parrot>(parrot(0), [.Wait { ms: 20_000 }], nabz.Network { noise: 300 })
+    // The ear may need a moment to learn the noise, but never mistakes it for a conversation.
+    assert r.agent.heard.len() == 0
+}
+
+test "noise from the first moment does not cut off the greeting" (seed: u64) {
+    let r = nabz.simulate<Parrot>(parrot(4000), [.Listen], nabz.Network { noise: 700, seed })
+    assert r.interruptions() == 0
+    assert r.agent.played == [1]
+}
+
+test "a caller who speaks at once is heard" (seed: u64) {
+    let r = nabz.simulate<Parrot>(parrot(0), [.Talk { ms: 2000 }, .Wait { ms: 1000 }], nabz.Network { noise: 40, seed })
+    assert r.agent.heard.len() == 1
+    assert r.agent.heard[0] >= 1500
+}
+
+test "a bad network loses audio, not the call" (seed: u64) {
+    let script: Vec<nabz.Step> = [.Listen]
+    for _ in 0..5 { script.push(.Talk { ms: 2000 }); script.push(.Wait { ms: 1000 }); script.push(.Listen) }
+    let r = nabz.simulate<Parrot>(parrot(500), script, nabz.Network { noise: 60, loss: 10, burst: 6, repeats: 20, delay_ms: 80, seed })
+    assert r.agent.heard.len() == 5
+    assert r.agent.ended == 1
+}

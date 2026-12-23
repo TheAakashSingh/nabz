@@ -1,0 +1,10 @@
+/// `nabz`: answer real phone calls from Blood.
+///
+/// The core (audio, messages, speech detection, the call itself, the simulated caller) is pure:
+/// it asks for nothing. Only `serve.blood` touches the network and the clock.
+Package {
+    name: "nabz"
+    version: "0.1.0"
+    src: "src"
+    caps: [.Clock, .Net]
+}

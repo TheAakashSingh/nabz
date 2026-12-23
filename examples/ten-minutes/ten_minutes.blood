@@ -1,0 +1,65 @@
+namespace ten_minutes
+
+/// A chatty agent: every sentence it hears gets a four-second answer.
+@derive(Copy)
+struct Chatty { sentences: u64 = 0, cut_off: u64 = 0 }
+
+impl nabz.Agent for Chatty {
+    fn on(mut a: Self, move event: nabz.Event, mut reply: nabz.Reply) {
+        match move event {
+            .Answered { .. } => { let _ = reply.play(nabz.tone(500, 2000, 2500)) }
+            .Heard { .. } => {
+                a.sentences += 1
+                let _ = reply.play(nabz.tone(440, 4000, 2500))
+            }
+            .Interrupted { .. } => a.cut_off += 1
+            .SpeechStarted | .Played { .. } | .Key { .. } | .Quiet { .. } | .Ended => {}
+        }
+    }
+}
+
+/// Ten minutes and a bit: the caller listens to one answer and talks over the next.
+pub fn script() -> Vec<nabz.Step> {
+    let steps: Vec<nabz.Step> = [.Listen]
+    for _ in 0..38 {
+        steps.push(.Talk { ms: 2500 })
+        steps.push(.Wait { ms: 1000 })
+        steps.push(.Listen)
+        steps.push(.Wait { ms: 400 })
+        steps.push(.Talk { ms: 2000 })
+        steps.push(.TalkOver { after_ms: 1500, ms: 1800 })
+        steps.push(.Wait { ms: 1000 })
+        steps.push(.Listen)
+    }
+    steps
+}
+
+/// A mobile call from a noisy street: hiss, lost and repeated audio, 120 ms each way.
+pub fn street() -> nabz.Network { nabz.Network { noise: 80, loss: 8, burst: 5, repeats: 5, delay_ms: 120, seed: 7 } }
+
+pub fn main() needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let from = std.sys.Clock.now()
+    let r = nabz.simulate<Chatty>(Chatty {}, script(), street())
+    let took = (std.sys.Clock.now() - from) / 1_000_000
+    let lines = r.lines()
+    let out = ""
+    for i in 0..lines.len() {
+        if i < 14 || i + 4 >= lines.len() { out.push("${lines[i]}\n") } else if i == 14 { out.push("  ...\n") }
+    }
+    let secs = r.ms / 1000
+    let cut = r.interruptions()
+    let slow = r.slowest_reply_ms()
+    let both = r.both_ms
+    let said = r.agent.sentences
+    out.push("\n$secs seconds of phone call, run in $took ms\n")
+    out.push("$said sentences heard, $cut interruptions, slowest answer $slow ms, $both ms of talking at once\n")
+    std.sys.Stdio.write_out(out)?
+}
+
+test "ten minutes on a bad line" {
+    let r = nabz.simulate<Chatty>(Chatty {}, script(), street())
+    assert r.ms > 600_000
+    assert r.interruptions() == 38
+    assert r.agent.cut_off == 38
+    assert r.slowest_reply_ms() < 1200
+}

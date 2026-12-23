@@ -1,0 +1,51 @@
+namespace nabz
+
+/// Samples per second on a phone line.
+pub const RATE: u64 = 8000
+
+/// Samples (and mu-law bytes) in one 20 ms frame.
+pub const FRAME: u64 = 160
+
+/// Milliseconds in one frame.
+pub const FRAME_MS: u64 = 20
+
+/// The mu-law byte for silence.
+pub const ULAW_SILENCE: u8 = 0xff
+
+/// Encodes one 16-bit sample as G.711 mu-law, the 8-bit format phone networks carry.
+pub fn nabz.ulaw_encode(sample: i16) -> u8 {
+    let v = sample.to_i32() >> 2
+    let mask: u32 = if v < 0 { 0x7f } else { 0xff }
+    let size = if v < 0 { -v } else { v }
+    let biased = (if size > 8159 { 8159 } else { size }) + 33
+    let seg: i32 = 0
+    let top: i32 = 0x3f
+    while seg < 8 && biased > top {
+        seg += 1
+        top = (top << 1) | 1
+    }
+    if seg >= 8 { return (0x7f ^ mask).to_u8() }
+    let low = (biased >> (seg + 1)) & 0x0f
+    (((seg << 4) | low).to_u32() ^ mask).to_u8()
+}
+
+/// Decodes one G.711 mu-law byte to a 16-bit sample.
+pub fn nabz.ulaw_decode(byte: u8) -> i16 {
+    let u = (byte ^ 0xff).to_i32()
+    let size = (((u & 0x0f) << 3) + 0x84) << ((u & 0x70) >> 4)
+    (if (u & 0x80) != 0 { 0x84 - size } else { size - 0x84 }).to_i16()
+}
+
+/// Encodes a whole clip.
+pub fn nabz.to_ulaw(pcm: [i16]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(pcm.len())
+    for s in pcm { out.push(nabz.ulaw_encode(s)) }
+    out
+}
+
+/// Decodes a whole clip.
+pub fn nabz.from_ulaw(bytes: [u8]) -> Vec<i16> {
+    let out: Vec<i16> = Vec.with_capacity(bytes.len())
+    for b in bytes { out.push(nabz.ulaw_decode(b)) }
+    out
+}

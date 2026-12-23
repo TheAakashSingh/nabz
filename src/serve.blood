@@ -1,0 +1,344 @@
+namespace nabz
+
+/// How the phone server listens and whom it trusts.
+pub struct nabz.ServeConfig {
+    pub port: u16 = 3000,
+    /// The address Twilio reaches you on, such as `https://calls.example.com`, with no path.
+    pub public_url: str = "",
+    /// Your Twilio auth token. With it, every request that Twilio did not sign is refused.
+    /// Leave it out only while testing on your own machine.
+    pub auth_token: str = "",
+    pub line: nabz.LineConfig = nabz.LineConfig {},
+    /// Calls answered at once. The next caller gets an error, which Twilio reads out.
+    pub max_calls: u64 = 200,
+}
+
+/// The configuration cannot work.
+@derive(std.Eq, std.Show)
+pub struct nabz.BadConfig { pub why: str }
+
+@derive(Copy)
+priv enum Phase { Request, Call, Closing }
+
+priv struct Conn<A> {
+    fd: Option<std.os.Fd>,
+    phase: Phase,
+    rx: std.bytes.Bytes,
+    tx: std.bytes.Bytes,
+    seen_ns: u64,
+    want_write: bool,
+    /// A text message that arrives in pieces.
+    pieces: Vec<u8>,
+    in_pieces: bool,
+    stream: str,
+    /// The call, once it has started: none or one.
+    line: Vec<nabz.Line<A>>,
+}
+
+priv const LISTENER: u64 = 0xffff_fffe
+priv const SECOND: u64 = 1_000_000_000
+/// Time to send a request, or to take the last bytes of an answer.
+priv const SHORT_NS: u64 = 10 * SECOND
+/// A call sends audio 50 times a second. This long without any means it is gone.
+priv const CALL_NS: u64 = 30 * SECOND
+/// Twilio takes audio as fast as we send it. A peer that lets this much pile up is not Twilio.
+priv const MAX_TX: u64 = 16 * 1024 * 1024
+
+priv fn is_host(s: str) -> bool {
+    if s.len == 0 || s.len > 255 { return false }
+    for i in 0..s.len {
+        let b = s.byte(i)
+        if !((b >= 48 && b <= 58) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45 || b == 46) { return false }
+    }
+    true
+}
+
+/// The host in `public_url`, or "" when there is none.
+priv fn host_of(cfg: nabz.ServeConfig) -> str fails { nabz.BadConfig } {
+    if cfg.public_url == "" {
+        if cfg.auth_token != "" { fail nabz.BadConfig { why: "auth_token needs public_url, because Twilio signs the public address" } }
+        return ""
+    }
+    if !cfg.public_url.starts_with("https://") { fail nabz.BadConfig { why: "public_url must start with https://" } }
+    let host = cfg.public_url[8..cfg.public_url.len].clone()
+    if !is_host(host) { fail nabz.BadConfig { why: "public_url must be only https:// and a host" } }
+    host
+}
+
+/// Answers phone calls until the process stops.
+///
+/// Point a Twilio number at `POST /voice`. Twilio then opens a WebSocket to `/media`, and `make`
+/// builds one agent for that call. `GET /health` answers `ok`. All calls share one thread, so an
+/// agent must not block. The server listens on 127.0.0.1 without TLS: put a tunnel or a proxy
+/// that speaks HTTPS in front of it.
+pub fn nabz.serve<A: nabz.Agent>(cfg: nabz.ServeConfig, make: () -> A)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { std.sys.IoError, nabz.BadConfig } {
+    let host = host_of(cfg)?
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x7f00_0001), cfg.port)
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 256 })?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
+
+    let conns = Vec.new_linear<Conn<A>>()
+    defer hang_up_all<A>(move conns)
+    let events: Vec<std.sys.PollEvent> = []
+    let swept = std.sys.Clock.now()
+    while true {
+        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(SECOND))?
+        let now = std.sys.Clock.now()
+        for ev in events {
+            let slot = ev.token.raw
+            if slot == LISTENER {
+                accept_all<A>(listener, mut poller, mut conns, now)
+                continue
+            }
+            if slot >= conns.len_linear() || conns[slot].fd is .None { continue }
+            let open = receive<A>(mut conns[slot], ev.readable || ev.hangup || ev.error)
+            if open { conns[slot].seen_ns = now }
+            if !open || !work<A>(mut conns[slot], cfg, host, busy_calls<A>(conns) >= cfg.max_calls, make) || !flush<A>(mut conns[slot], mut poller, slot) {
+                drop_conn<A>(mut conns[slot], mut poller)
+            }
+        }
+        if now >= swept + SECOND {
+            swept = now
+            for slot in 0..conns.len_linear() {
+                if conns[slot].fd is .None { continue }
+                let limit = if conns[slot].phase is .Call { CALL_NS } else { SHORT_NS }
+                if now > conns[slot].seen_ns + limit { drop_conn<A>(mut conns[slot], mut poller) }
+            }
+        }
+    }
+}
+
+priv fn hang_up_all<A: nabz.Agent>(move conns: Vec<Conn<A>>) needs { std.sys.Net } {
+    Vec.drain_with(move conns) { move c =>
+        let Conn { fd, .. } = move c
+        if move fd is .Some(f) { std.sys.Net.close_quiet(move f) }
+    }
+}
+
+priv fn busy_calls<A: nabz.Agent>(conns: Vec<Conn<A>>) -> u64 {
+    let n: u64 = 0
+    for c in conns { if c.phase is .Call && c.fd is .Some(_) { n += 1 } }
+    n
+}
+
+priv fn fresh<A: nabz.Agent>(move fd: std.os.Fd, now: u64) -> Conn<A> {
+    Conn<A> {
+        fd: .Some(move fd), phase: .Request, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), seen_ns: now,
+        want_write: false, pieces: [], in_pieces: false, stream: "", line: [],
+    }
+}
+
+priv fn accept_all<A: nabz.Agent>(listener: std.os.Fd, mut poller: std.sys.Poller, mut conns: Vec<Conn<A>>, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    for _ in 0..64 {
+        let fd = std.sys.Net.accept_nonblocking(listener) catch { std.sys.IoError { .. } => return }
+        let slot: u64 = 0
+        while slot < conns.len_linear() && conns[slot].fd is .Some(_) { slot += 1 }
+        // Far more open sockets than calls means somebody is only knocking.
+        if slot >= 4096 {
+            std.sys.Net.close_quiet(move fd)
+            return
+        }
+        if (try std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: slot }, std.sys.Interest.of(.Readable))) is .Err(_) {
+            std.sys.Net.close_quiet(move fd)
+            continue
+        }
+        if slot == conns.len_linear() {
+            conns.push_linear(fresh<A>(move fd, now))
+        } else {
+            // `drop_conn` left everything else in this slot empty.
+            if move std.mem.replace<Option<std.os.Fd>>(mut conns[slot].fd, .Some(move fd)) is .Some(old) { std.sys.Net.close_quiet(move old) }
+            conns[slot].phase = .Request
+            conns[slot].seen_ns = now
+        }
+    }
+}
+
+priv fn would_block(e: std.sys.IoError) -> bool { e.kind is .WouldBlock }
+
+/// Reads what has arrived. Returns false once the other side is gone.
+priv fn receive<A: nabz.Agent>(mut c: Conn<A>, readable: bool) -> bool needs { std.sys.Net } {
+    if !readable { return true }
+    let Option.Some(fd) = c.fd else { return false }
+    // At most this much per turn, so one busy connection cannot starve the others.
+    for _ in 0..8 {
+        match (try std.sys.Net.recv_upto(fd, mut c.rx, 16_384)) {
+            .Ok(n) => if n < 16_384 { return n > 0 }
+            .Err(e) => return would_block(e)
+        }
+    }
+    true
+}
+
+/// Sends what is waiting. Returns false when the connection should be closed.
+priv fn flush<A: nabz.Agent>(mut c: Conn<A>, mut poller: std.sys.Poller, slot: u64) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let Option.Some(fd) = c.fd else { return false }
+    while c.tx.len() > 0 {
+        let none: [u8; 0] = []
+        match (try std.sys.Net.send_vectored2(fd, c.tx.view_of(), none)) {
+            .Ok(n) => c.tx.consume(n)
+            .Err(e) => if would_block(e) { break } else { return false }
+        }
+    }
+    let left = c.tx.len()
+    if left == 0 && c.phase is .Closing || left > MAX_TX { return false }
+    if (left > 0) != c.want_write {
+        c.want_write = left > 0
+        let interest = std.sys.Interest.of(.Readable)
+        if c.want_write { interest = interest.with(.Writable) }
+        return (try std.sys.Poll.modify_fd(mut poller, fd.borrow(), std.sys.Token { raw: slot }, interest)) is .Ok(_)
+    }
+    true
+}
+
+priv fn drop_conn<A: nabz.Agent>(mut c: Conn<A>, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    // A lost connection ends the call like a hang-up, so the agent always hears `Ended`.
+    let unsent: Vec<nabz.Command> = []
+    if c.line.len() > 0 { with_line<A>(mut c, .Stop, mut unsent) }
+    c.line = []
+    c.rx = std.bytes.Bytes.new()
+    c.tx = std.bytes.Bytes.new()
+    c.pieces = []
+    c.in_pieces = false
+    c.want_write = false
+    c.stream = ""
+    c.phase = .Closing
+    if move std.mem.replace<Option<std.os.Fd>>(mut c.fd, .None) is .Some(fd) {
+        let _ = try std.sys.Poll.deregister_fd(mut poller, fd.borrow())
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+priv fn with_line<A: nabz.Agent>(mut c: Conn<A>, move message: nabz.Incoming, mut out: Vec<nabz.Command>) {
+    if c.line.len() > 0 { nabz.Line.take<A>(mut c.line[0], move message, mut out) }
+}
+
+/// Handles everything complete in `rx`. Returns false when the connection should be closed.
+priv fn work<A: nabz.Agent>(mut c: Conn<A>, cfg: nabz.ServeConfig, host: str, full: bool, make: () -> A) -> bool {
+    if c.phase is .Request {
+        match read_request(c.rx.view_of()) {
+            .More => return true
+            .Bad { status } => {
+                c.tx.push_str(write_response("$status Refused", "text/plain", "refused\n"))
+                c.phase = .Closing
+            }
+            .Got { request, used } => {
+                c.rx.consume(used)
+                answer<A>(mut c, request, cfg, host, full)
+            }
+        }
+    }
+    while c.phase is .Call {
+        match read_frame(c.rx.view_of()) {
+            .More => return true
+            .Broken { code } => close_ws<A>(mut c, code)
+            .Got { fin, op, payload, used } => {
+                c.rx.consume(used)
+                message<A>(mut c, fin, op, move payload, cfg, make)
+            }
+        }
+    }
+    true
+}
+
+priv fn close_ws<A: nabz.Agent>(mut c: Conn<A>, code: u16) {
+    push_frame(mut c.tx, 8, [(code >> 8).to_u8(), (code & 0xff).to_u8()])
+    c.phase = .Closing
+}
+
+/// Answers one HTTP request, or turns it into a call.
+priv fn answer<A: nabz.Agent>(mut c: Conn<A>, r: Request, cfg: nabz.ServeConfig, host: str, full: bool) {
+    let signature = header(r, "x-twilio-signature")
+    let text = "text/plain"
+    let reply = if r.path == "/health" && r.method == "GET" {
+        write_response("200 OK", text, "ok\n")
+    } else if r.path == "/voice" && r.method == "POST" {
+        let fields = read_form(r.body) catch { std.Malformed { .. } => [] }
+        let here = header(r, "host")
+        if cfg.auth_token != "" && !nabz.is_signed(cfg.auth_token, "https://$host/voice", fields, signature) {
+            write_response("403 Forbidden", text, "not signed by Twilio\n")
+        } else if host != "" {
+            write_response("200 OK", "text/xml", nabz.twiml("wss://$host/media"))
+        } else if is_host(here) {
+            write_response("200 OK", "text/xml", nabz.twiml("ws://$here/media"))
+        } else {
+            write_response("400 Bad Request", text, "no usable Host header\n")
+        }
+    } else if r.path == "/media" && r.method == "GET" {
+        let up = write_upgrade(header(r, "sec-websocket-key"))
+        if up == "" || header(r, "sec-websocket-version") != "13" || !has_token(header(r, "upgrade"), "websocket") || !has_token(header(r, "connection"), "upgrade") {
+            write_response("400 Bad Request", text, "this address speaks WebSocket\n")
+        } else if cfg.auth_token != "" && !nabz.is_signed(cfg.auth_token, "wss://$host/media", [], signature) {
+            write_response("403 Forbidden", text, "not signed by Twilio\n")
+        } else if full {
+            write_response("503 Service Unavailable", text, "all lines are busy\n")
+        } else {
+            c.tx.push_str(up)
+            c.phase = .Call
+            return
+        }
+    } else {
+        write_response("404 Not Found", text, "nothing here\n")
+    }
+    c.tx.push_str(reply)
+    c.phase = .Closing
+}
+
+/// Handles one WebSocket frame.
+priv fn message<A: nabz.Agent>(mut c: Conn<A>, fin: bool, op: u8, move payload: Vec<u8>, cfg: nabz.ServeConfig, make: () -> A) {
+    match op {
+        8 => {
+                close_ws<A>(mut c, 1000)
+                return
+            }
+        9 => {
+                push_frame(mut c.tx, 10, payload)
+                return
+            }
+        10 => return
+        2 => {
+                close_ws<A>(mut c, 1003)
+                return
+            }
+        1 => {
+            if c.in_pieces {
+                close_ws<A>(mut c, 1002)
+                return
+            }
+            c.pieces = move payload
+        }
+        _ => {
+            if !c.in_pieces {
+                close_ws<A>(mut c, 1002)
+                return
+            }
+            if c.pieces.len() + payload.len() > MAX_MESSAGE {
+                close_ws<A>(mut c, 1009)
+                return
+            }
+            for b in payload { c.pieces.push(b) }
+        }
+    }
+    c.in_pieces = !fin
+    if !fin { return }
+    let whole = std.mem.replace(mut c.pieces, [])
+    // One message we cannot read is not worth ending somebody's call for.
+    let got = nabz.read_message(whole) catch { nabz.BadMessage { .. } => return }
+    let commands: Vec<nabz.Command> = []
+    if got is .Start { stream, .. } {
+        if c.line.len() > 0 { return }
+        c.stream = stream.clone()
+        c.line.push(nabz.Line.new<A>(make(), cfg.line))
+    }
+    with_line<A>(mut c, move got, mut commands)
+    let texts: Vec<str> = []
+    let stay = true
+    for x in commands { if !nabz.write_command(c.stream, x, mut texts) { stay = false } }
+    for t in texts { push_frame(mut c.tx, 1, std.bytes.of_str(t).view_of()) }
+    if !stay { close_ws<A>(mut c, 1000) }
+}

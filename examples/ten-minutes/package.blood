@@ -1,0 +1,5 @@
+Package {
+    name: "ten-minutes"
+    entry: "ten_minutes.main"
+    deps: [Dep { name: "nabz", caps: [.Clock, .Net] }]
+}

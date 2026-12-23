@@ -1,0 +1,386 @@
+namespace nabz
+
+/// One thing the simulated caller does.
+@derive(std.Eq, std.Show)
+pub enum nabz.Step {
+    /// Speaks for this long.
+    Talk { ms: u64 },
+    /// Says nothing.
+    Wait { ms: u64 },
+    /// Stays silent until the agent has finished speaking (at most 60 s).
+    Listen,
+    /// Waits until the agent has been speaking for `after_ms`, then talks over it for `ms`. If that
+    /// has not happened within 15 s, talks anyway.
+    TalkOver { after_ms: u64, ms: u64 },
+    /// Presses one key.
+    Press { digit: str },
+}
+
+/// What the phone network is like.
+@derive(Copy, std.Eq, std.Show)
+pub struct nabz.Network {
+    /// Background noise on the caller's side, as an RMS level.
+    pub noise: u64 = 0,
+    /// Out of 1000 frames, how many begin a burst of missing audio.
+    pub loss: u64 = 0,
+    /// Longest burst of missing frames.
+    pub burst: u64 = 5,
+    /// Out of 1000 frames, how many arrive twice.
+    pub repeats: u64 = 0,
+    /// Delay in each direction.
+    pub delay_ms: u64 = 0,
+    /// How loud the caller speaks, as an RMS level.
+    pub voice: u64 = 2000,
+    pub seed: u64 = 1,
+}
+
+/// Something that really happened on the simulated call, as the caller would tell it.
+@derive(std.Eq, std.Show)
+pub enum nabz.What {
+    CallerStarts,
+    CallerStops,
+    CallerPresses { digit: str },
+    AgentStarts { clip: u64 },
+    AgentStops { clip: u64 },
+    AgentCutOff { clip: u64, heard_ms: u64 },
+    AgentPresses { digits: str },
+    AgentHangsUp,
+    CallerHangsUp,
+}
+
+@derive(std.Eq, std.Show)
+pub struct nabz.Moment {
+    pub at_ms: u64,
+    pub what: nabz.What,
+}
+
+/// How a simulated call went.
+pub struct nabz.Report<A> {
+    pub agent: A,
+    pub log: Vec<nabz.Moment>,
+    /// Length of the call.
+    pub ms: u64,
+    /// For each time the caller finished speaking and the agent answered, the silence between.
+    pub reply_ms: Vec<u64>,
+    /// How long both were speaking at once.
+    pub both_ms: u64,
+    /// Messages carried in both directions.
+    pub messages: u64,
+}
+
+@derive(Copy)
+priv struct Clip { clip: u64, left: u64, played: u64 }
+priv enum Queued { Audio(Clip), Mark { name: str } }
+priv struct Letter { due: u64, text: str }
+
+/// The far end of the line: what Twilio and the caller's handset do.
+priv struct Phone {
+    now: u64,
+    queue: Vec<Queued>,
+    /// On their way to the agent and to the caller.
+    to_line: Vec<Letter>,
+    to_phone: Vec<Letter>,
+    log: Vec<nabz.Moment>,
+    next_clip: u64,
+    messages: u64,
+    gone: bool,
+}
+
+/// One second of speech-like sound: a 125 Hz voice, four syllables, the last one trailing off.
+pub fn nabz.voice(level: u64) -> Vec<i16> {
+    let raw: Vec<f64> = []
+    let power = 0.0
+    let tau: f64 = 6.283185307179586
+    for i in 0..RATE {
+        let t = i.to_f64() / RATE.to_f64()
+        let x = 0.0
+        for h in 1..20 {
+            let hf = h.to_f64()
+            let near = (hf * 125.0 - 600.0) / 300.0
+            x += (tau * 125.0 * hf * t).sin() * (0.2 / hf + 1.0 / (1.0 + near * near))
+        }
+        let s = (tau * 2.0 * t).sin().abs()
+        let shaped = x * (0.06 + 0.94 * s * s)
+        raw.push(shaped)
+        power += shaped * shaped
+    }
+    let gain = level.to_f64() / (power / RATE.to_f64()).sqrt()
+    [to_sample(x * gain) for x in raw]
+}
+
+/// A steady tone, handy for beeps.
+pub fn nabz.tone(hz: u64, ms: u64, level: u64) -> Vec<i16> {
+    let peak = level.to_f64() * 1.4142135623730951
+    let step = 6.283185307179586 * hz.to_f64() / RATE.to_f64()
+    [to_sample((step * i.to_f64()).sin() * peak) for i in 0..ms * RATE / 1000]
+}
+
+priv fn to_sample(x: f64) -> i16 {
+    let y = if x > 32_000.0 { 32_000.0 } else if x < -32_000.0 { -32_000.0 } else { x }
+    y.to_i64().to_i16()
+}
+
+@overflow(wrap)
+priv fn roll(mut s: u64) -> u64 {
+    s ^= s << 13
+    s ^= s >> 7
+    s ^= s << 17
+    s
+}
+
+priv fn note(mut p: Phone, move what: nabz.What) { p.log.push(nabz.Moment { at_ms: p.now, what: move what }) }
+
+/// What the phone does with a message from the line, read back from the real wire format.
+priv fn phone_reads(mut p: Phone, text: str) fails { std.json.Bad, std.Malformed } {
+    let c = std.json.Cursor.new(text)
+    match c.field("event")?.as_str()? {
+        "media" => {
+            let raw = c.field("media")?.field("payload")?.as_str()?
+            let ulaw = std.enc.base64_decode_vec(raw, std.enc.Base64.Standard)?
+            let clip = p.next_clip
+            p.next_clip += 1
+            p.queue.push(.Audio(Clip { clip, left: ulaw.len(), played: 0 }))
+        }
+        "mark" => p.queue.push(.Mark { name: c.field("mark")?.field("name")?.as_str()? })
+        "clear" => {
+            // Twilio throws the audio away and sends back every mark that was waiting.
+            let marks: Vec<str> = []
+            let cut: Option<nabz.What> = .None
+            let waiting: Vec<Queued> = std.mem.replace(mut p.queue, [])
+            for q in move waiting {
+                match move q {
+                    .Audio(a) => if a.played > 0 { cut = .Some(.AgentCutOff { clip: a.clip, heard_ms: a.played * 1000 / RATE }) }
+                    .Mark { name } => marks.push(name)
+                }
+            }
+            if move cut is .Some(w) { note(mut p, move w) }
+            for name in move marks { send_mark(mut p, name) }
+        }
+        "dtmf" => note(mut p, .AgentPresses { digits: c.field("dtmf")?.field("digits")?.as_str()? })
+        _ => {}
+    }
+}
+
+priv fn send_mark(mut p: Phone, name: str) {
+    let text = "{\"event\":\"mark\",\"streamSid\":\"MZsim\",\"mark\":{\"name\":\"$name\"}}"
+    p.to_line.push(Letter { due: p.now, text })
+}
+
+/// Plays one frame of the agent's audio. Returns whether the caller heard anything.
+priv fn play_frame(mut p: Phone) -> bool {
+    let room = FRAME
+    let heard = false
+    while p.queue.len() > 0 {
+        let first = p.queue.remove(0) ?? break
+        match move first {
+            .Mark { name } => send_mark(mut p, name)
+            .Audio(a) => {
+                let Clip { clip, left, played } = move a
+                if played == 0 && left > 0 { note(mut p, .AgentStarts { clip }) }
+                let n = if left < room { left } else { room }
+                room -= n
+                heard = heard || n > 0
+                if left > n {
+                    p.queue.insert(0, .Audio(Clip { clip, left: left - n, played: played + n })) ?? {}
+                    break
+                }
+                if left > 0 { p.log.push(nabz.Moment { at_ms: p.now + FRAME_MS, what: .AgentStops { clip } }) }
+            }
+        }
+    }
+    heard
+}
+
+/// Writes a command the way the server does. Returns false when the call should end.
+pub fn nabz.write_command(stream: str, command: nabz.Command, mut out: Vec<str>) -> bool {
+    match command {
+        .Play { clip, ulaw } => {
+            out.push(nabz.write_audio(stream, ulaw))
+            out.push(nabz.write_mark(stream, nabz.mark_name(clip)))
+        }
+        .Clear => out.push(nabz.write_clear(stream))
+        .Keys { digits } => out.push(nabz.write_keys(stream, digits))
+        .HangUp => return false
+    }
+    true
+}
+
+/// Runs a whole phone call against `agent` with no network, no audio device and no waiting.
+///
+/// Every message passes through the real wire format in both directions, so what works here is
+/// what the server does. The same script, network and seed always give the same call.
+pub fn nabz.simulate<A: nabz.Agent>(
+    move agent: A,
+    script: Vec<nabz.Step>,
+    network: nabz.Network = nabz.Network {},
+    cfg: nabz.LineConfig = nabz.LineConfig {},
+) -> nabz.Report<A> {
+    let line = nabz.Line.new<A>(move agent, cfg)
+    let voice = nabz.voice(network.voice)
+    let p = Phone { now: 0, queue: [], to_line: [], to_phone: [], log: [], next_clip: 1, messages: 0, gone: false }
+    let rng = network.seed * 2 + 0x9e37_79b9_7f4a_7c15
+    let commands: Vec<nabz.Command> = []
+    line.take(.Start { stream: "MZsim", call: "CAsim", params: [] }, mut commands)
+
+    let at: u64 = 0
+    let into: u64 = 0
+    let waited: u64 = 0
+    let agent_ms: u64 = 0
+    let was_talking = false
+    let missing: u64 = 0
+    let both_ms: u64 = 0
+    let hiss = network.noise.to_f64() * 1.7320508075688772
+    while !p.gone {
+        // 1. What the line asked for travels to the phone.
+        let texts: Vec<str> = []
+        let bye = false
+        for c in commands { if !nabz.write_command("MZsim", c, mut texts) { bye = true } }
+        commands.clear()
+        for t in move texts { p.to_phone.push(Letter { due: p.now + network.delay_ms, text: t }) }
+        if bye {
+            note(mut p, .AgentHangsUp)
+            break
+        }
+        while p.to_phone.len() > 0 && p.to_phone[0].due <= p.now {
+            let Letter { text, .. } = p.to_phone.remove(0) ?? break
+            p.messages += 1
+            // Our own writer made this text, so a failure here is a bug worth stopping for.
+            phone_reads(mut p, text) catch { std.json.Bad { .. } | std.Malformed { .. } => assert false }
+        }
+
+        // 2. What the caller does in this frame.
+        let agent_busy = p.queue.len() > 0 || p.to_phone.len() > 0
+        let talking = false
+        while at < script.len() {
+            let done = match script[at] {
+                .Talk { ms } => { talking = into < ms; into >= ms }
+                .Wait { ms } => into >= ms
+                .Listen => (into > 2 * network.delay_ms && !agent_busy) || into >= 60_000
+                .TalkOver { after_ms, ms } => {
+                    // `into` stands still until the agent has spoken long enough.
+                    if into == 0 && agent_ms < after_ms && waited < 15_000 {
+                        waited += FRAME_MS
+                        break
+                    }
+                    talking = into < ms
+                    into >= ms
+                }
+                .Press { digit } => {
+                    note(mut p, .CallerPresses { digit: digit.clone() })
+                    p.to_line.push(Letter { due: p.now, text: "{\"event\":\"dtmf\",\"dtmf\":{\"track\":\"inbound\",\"digit\":\"$digit\"}}" })
+                    true
+                }
+            }
+            if !done { into += FRAME_MS; break }
+            at += 1
+            into = 0
+            waited = 0
+            talking = false
+        }
+        if talking != was_talking {
+            note(mut p, if talking { .CallerStarts } else { .CallerStops })
+            was_talking = talking
+        }
+
+        // 3. The caller hears the agent.
+        let heard = play_frame(mut p)
+        agent_ms = if heard { agent_ms + FRAME_MS } else { 0 }
+        if heard && talking { both_ms += FRAME_MS }
+
+        // 4. The caller's audio travels to the line, unless the network loses it.
+        if missing > 0 { missing -= 1 } else if network.loss > 0 && roll(mut rng) % 1000 < network.loss {
+            missing = 1 + roll(mut rng) % (if network.burst > 0 { network.burst } else { 1 })
+        }
+        let ulaw: Vec<u8> = Vec.with_capacity(FRAME)
+        let base = p.now * RATE / 1000 % RATE
+        for i in 0..FRAME {
+            let x = if talking { voice[base + i].to_f64() } else { 0.0 }
+            if network.noise > 0 { x += hiss * ((roll(mut rng) >> 11).to_f64() / 4503599627370496.0 - 1.0) }
+            ulaw.push(nabz.ulaw_encode(to_sample(x)))
+        }
+        if missing == 0 {
+            let payload = std.enc.base64_str(ulaw, std.enc.Base64.Standard)
+            let stamp = p.now
+            let text = "{\"event\":\"media\",\"media\":{\"track\":\"inbound\",\"timestamp\":\"$stamp\",\"payload\":\"$payload\"}}"
+            if network.repeats > 0 && roll(mut rng) % 1000 < network.repeats { p.to_line.push(Letter { due: p.now, text: text.clone() }) }
+            p.to_line.push(Letter { due: p.now, text })
+        }
+        p.now += FRAME_MS
+        while p.to_line.len() > 0 && p.to_line[0].due + network.delay_ms < p.now {
+            let Letter { text, .. } = p.to_line.remove(0) ?? break
+            p.messages += 1
+            let got = nabz.read_message(text) catch { nabz.BadMessage { .. } => .Ignored }
+            line.take(move got, mut commands)
+        }
+
+        // 5. With nothing left to do and nothing left to hear, the caller hangs up.
+        if at >= script.len() {
+            if p.queue.len() > 0 || p.to_phone.len() > 0 || commands.len() > 0 { into = 0 } else { into += FRAME_MS }
+            if into >= 2000 + 2 * network.delay_ms { p.gone = true }
+        }
+    }
+    if p.gone {
+        note(mut p, .CallerHangsUp)
+        line.end(mut commands)
+    }
+    let Phone { log, now, messages, .. } = move p
+    let nabz.Line { agent: back, .. } = move line
+    let reply_ms = replies(log)
+    nabz.Report<A> { agent: move back, log: move log, ms: now, reply_ms, both_ms, messages }
+}
+
+priv fn replies(log: Vec<nabz.Moment>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let since: Option<u64> = .None
+    for m in log {
+        match m.what {
+            .CallerStops => since = .Some(m.at_ms)
+            .CallerStarts => since = .None
+            .AgentStarts { .. } => {
+                if since is .Some(from) { out.push(m.at_ms - from) }
+                since = .None
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// How often the caller cut the agent off.
+pub fn nabz.Report.interruptions<A>(r: nabz.Report<A>) -> u64 {
+    let n: u64 = 0
+    for m in r.log { if m.what is .AgentCutOff { .. } { n += 1 } }
+    n
+}
+
+/// The slowest answer, or 0 if there was none.
+pub fn nabz.Report.slowest_reply_ms<A>(r: nabz.Report<A>) -> u64 {
+    let n: u64 = 0
+    for ms in r.reply_ms { if ms > n { n = ms } }
+    n
+}
+
+/// The call as lines of text, for printing.
+pub fn nabz.Report.lines<A>(r: nabz.Report<A>) -> Vec<str> {
+    [describe(m) for m in r.log]
+}
+
+priv fn describe(m: nabz.Moment) -> str {
+    let min = m.at_ms / 60_000
+    let sec = m.at_ms / 1000 % 60
+    let part = m.at_ms % 1000 / 10
+    let s = if sec < 10 { "0$sec" } else { "$sec" }
+    let h = if part < 10 { "0$part" } else { "$part" }
+    let what = match m.what {
+        .CallerStarts => "caller  speaks"
+        .CallerStops => "caller  stops"
+        .CallerPresses { digit } => "caller  presses $digit"
+        .AgentStarts { clip } => "agent   speaks (clip $clip)"
+        .AgentStops { clip } => "agent   finishes (clip $clip)"
+        .AgentCutOff { clip, heard_ms } => "agent   is cut off after $heard_ms ms (clip $clip)"
+        .AgentPresses { digits } => "agent   presses $digits"
+        .AgentHangsUp => "agent   hangs up"
+        .CallerHangsUp => "caller  hangs up"
+    }
+    "$min:$s.$h  $what"
+}
